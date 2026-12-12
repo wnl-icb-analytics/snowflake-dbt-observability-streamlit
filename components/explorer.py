@@ -36,6 +36,11 @@ def search(term):
     )
 
 
+def _wrap_identifier(text):
+    """Allow long dbt names to wrap at underscores in narrow sidebars."""
+    return text.replace("_", "_\u200b")
+
+
 def quick_search():
     term = st.text_input("Find a model or test", placeholder="Name, column or path", key="find").strip()
     if not term:
@@ -44,14 +49,25 @@ def quick_search():
     if matches.empty:
         st.caption("No matches in the current project")
         return
-    if len(matches) > 30:
-        st.caption("First 30 results. Refine your search to narrow the list.")
-    labels = {r.UNIQUE_ID: f"{r.KIND} · {r.NAME} · {r.CONTEXT or ''}" for r in matches.head(30).itertuples()}
-    choice = st.selectbox("Matches", list(labels), format_func=labels.get, key="match")
-    if choice:
-        st.caption(f"`{choice}`")
-    if choice and st.button("Open", icon=":material/arrow_forward:"):
-        (nav.open_test if choice.startswith("test.") else nav.open_model)(choice)
+    results = {r.UNIQUE_ID: r for r in matches.head(30).itertuples()}
+    captions = [
+        " · ".join(filter(None, [r.KIND, _wrap_identifier((r.CONTEXT or "").strip(" ·"))]))
+        for r in results.values()
+    ]
+    with st.container(height=300 if len(results) > 4 else "content", border=False):
+        choice = st.radio(
+            "First 30 matches" if len(matches) > 30 else "Matches",
+            list(results),
+            format_func=lambda uid: _wrap_identifier(results[uid].NAME),
+            captions=captions,
+            width="stretch",
+            key="match",
+        )
+    selected = results[choice]
+    is_test = selected.KIND == "Test"
+    st.code(choice if is_test else selected.NAME, language=None, wrap_lines=True)
+    if st.button(f"Open {selected.KIND.lower()}", icon=":material/arrow_forward:"):
+        (nav.open_test if is_test else nav.open_model)(choice)
 
 
 def filters(df, fields, key):

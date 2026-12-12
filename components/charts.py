@@ -83,15 +83,10 @@ def row_count_change_chart(df: pd.DataFrame, height: int = 250) -> alt.Chart:
     if df.empty or len(df) < 2:
         return alt.Chart().mark_text().encode(text=alt.value("Not enough data"))
 
-    # Prepare data: get first and last row count per day
     df = df.sort_values("RUN_STARTED_AT").copy()
     df["DATE"] = pd.to_datetime(df["RUN_STARTED_AT"]).dt.date
 
-    # For each day, get the net change (last count - first count of previous day)
-    daily = df.groupby("DATE").agg(
-        FIRST_COUNT=("ROW_COUNT", "first"),
-        LAST_COUNT=("ROW_COUNT", "last"),
-    ).reset_index()
+    daily = df.groupby("DATE", as_index=False).agg(LAST_COUNT=("ROW_COUNT", "last"))
     daily["DATE"] = pd.to_datetime(daily["DATE"])
 
     # Calculate change from previous day's last count
@@ -103,10 +98,16 @@ def row_count_change_chart(df: pd.DataFrame, height: int = 250) -> alt.Chart:
     if daily.empty:
         return alt.Chart().mark_text().encode(text=alt.value("Not enough data"))
 
-    # Bar chart with conditional coloring
-    bars = alt.Chart(daily).mark_bar().encode(
-        x=alt.X("DATE:T", title="Date"),
-        y=alt.Y("CHANGE:Q", title="Row Change"),
+    # Size bars relative to a calendar day, keeping gaps for days without runs.
+    dates = pd.date_range(daily["DATE"].min(), daily["DATE"].max())
+    width = 40 if len(dates) < 5 else {"band": 0.62}
+    midpoints = [date.isoformat() for date in dates + pd.Timedelta(hours=12)]
+    bars = alt.Chart(daily).mark_bar(width=width, cornerRadius=2).encode(
+        x=alt.X(
+            "yearmonthdate(DATE):T", title="Date",
+            axis=alt.Axis(values=midpoints, format="%d %b", labelOverlap="greedy", labelFlush=False),
+        ),
+        y=alt.Y("CHANGE:Q", title="Row Change", stack=None),
         color=alt.condition(
             alt.datum.CHANGE >= 0,
             alt.value("#28a745"),

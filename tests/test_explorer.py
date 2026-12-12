@@ -1,7 +1,7 @@
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
-from components import detail, explorer, ui
+from components import charts, detail, explorer, ui
 from page_modules.alerts import _calculate_test_resolution_metrics
 from services.jobs_service import expected_slots, match_slots
 
@@ -79,6 +79,53 @@ def test_lookup_binds_literal_search(monkeypatch):
     query, params = explorer.search(term)
     assert term not in query
     assert params == (term,) * 3
+
+
+def test_sidebar_distinguishes_long_names_and_opens_the_selected_result(monkeypatch):
+    name = "dim_person_demographics"
+    longer = f"{name}_history"
+    test_id = f"test.x.unique_{longer}.abc"
+    matches = pd.DataFrame([
+        ("Model", name, f"model.x.{name}", "REPORTING"),
+        ("Model", longer, f"model.x.{longer}", "HISTORY"),
+        ("Test", "unique", test_id, f"{longer} · id"),
+    ], columns=["KIND", "NAME", "UNIQUE_ID", "CONTEXT"])
+    monkeypatch.setattr(explorer, "search", lambda term: matches)
+    app = AppTest.from_string("from components import explorer; explorer.quick_search()").run()
+    app.text_input[0].set_value(name).run()
+    assert app.code[0].value == name
+    assert app.code[0].proto.wrap_lines
+    assert app.radio[0].proto.captions[1] == "Model · HISTORY"
+    app.radio[0].set_value(f"model.x.{longer}").run()
+    assert app.code[0].value == longer
+    app.button[0].click().run()
+    assert app.query_params["model"] == [f"model.x.{longer}"]
+    app.radio[0].set_value(test_id).run()
+    app.button[0].click().run()
+    assert app.query_params["test"] == [test_id]
+    assert not app.exception
+
+
+def test_metric_borders_follow_the_columns_when_only_one_has_a_delta():
+    app = AppTest.from_string("""
+from components.ui import metric_row
+metric_row([("Latest", "Success"), ("Row count", "2.5M", {"delta": "+222"})])
+""").run()
+    assert len(app.metric) == 2
+    assert all(col.proto.show_border for col in app.get("column"))
+    assert app.metric[1].delta == "+222"
+
+
+def test_row_change_bars_use_calendar_days_and_the_last_run_each_day():
+    df = pd.DataFrame({
+        "RUN_STARTED_AT": pd.to_datetime(["2026-12-01 06:00", "2026-12-02 06:00", "2026-12-02 09:00", "2026-12-07 06:00"]),
+        "ROW_COUNT": [100, 105, 120, 90],
+    })
+    bars = charts.row_count_change_chart(df).layer[0]
+    assert bars.data["CHANGE"].tolist() == [20, -30]
+    spec = bars.to_dict()
+    assert spec["mark"]["width"] == {"band": 0.62}
+    assert spec["encoding"]["x"]["timeUnit"] == "yearmonthdate"
 
 
 def test_catalogue_state_survives_nested_details():

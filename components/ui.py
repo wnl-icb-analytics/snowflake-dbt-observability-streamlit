@@ -16,10 +16,10 @@ def page_header(title: str, caption: str | None = None):
 
 def metric_row(items):
     """Bordered metrics in one row. items: (label, value) or (label, value, kwargs)."""
-    cols = st.columns(len(items))
+    cols = st.columns(len(items), border=True)
     for col, item in zip(cols, items):
         label, value, *extra = item
-        col.metric(label, value, border=True, **(extra[0] if extra else {}))
+        col.metric(label, value, **(extra[0] if extra else {}))
 
 
 def empty_state(message: str, ok: bool = False):
