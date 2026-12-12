@@ -115,6 +115,21 @@ def format_duration(seconds) -> str:
     return f"{seconds}s"
 
 
+def elapsed_label(seconds) -> str:
+    """Show the two most useful units, including zero and subsecond waits."""
+    if is_missing(seconds):
+        return ""
+    if 0 < seconds < 0.1:
+        return "<0.1s"
+    if seconds < 59.95:
+        return f"{seconds:.1f}s" if seconds else "0s"
+    if seconds < 3599.5:
+        minutes, secs = divmod(round(seconds), 60)
+        return f"{minutes}m {secs:02d}s"
+    hours, minutes = divmod(round(seconds / 60), 60)
+    return f"{hours}h {minutes:02d}m"
+
+
 def format_hours(hours) -> str:
     """Format a number of hours compactly (e.g. '40m', '5.2h', '1.5d')."""
     if is_missing(hours):

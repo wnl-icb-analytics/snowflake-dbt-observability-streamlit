@@ -15,22 +15,6 @@ from database import run_query
 from services.jobs_service import job_columns_sql
 
 
-def get_runtime_summary(days: int = DEFAULT_LOOKBACK_DAYS):
-    """Total and average execution time of successful model runs."""
-    query = f"""
-    SELECT
-        SUM(execution_time) as total_execution_time,
-        COUNT(*) as total_runs,
-        AVG(execution_time) as avg_execution_time,
-        COUNT(DISTINCT unique_id) as models_run
-    FROM {ELEMENTARY_SCHEMA}.dbt_run_results
-    WHERE generated_at >= DATEADD(day, -{days}, SYSDATE())
-    AND status = 'success'
-    AND resource_type = 'model'
-    """
-    return run_query(query)
-
-
 def get_model_runtimes(days: int = DEFAULT_LOOKBACK_DAYS):
     """Per-model runtime stats ranked by total time, with the daily average
     execution time as a series for sparklines. One query for all models."""
@@ -63,6 +47,7 @@ def get_model_runtimes(days: int = DEFAULT_LOOKBACK_DAYS):
             SUM(execution_time) as total_time,
             AVG(execution_time) as avg_time,
             MAX(execution_time) as max_time,
+            COUNT(execution_time) as timed_runs,
             COUNT(*) as run_count
         FROM runs
         GROUP BY unique_id
@@ -74,6 +59,7 @@ def get_model_runtimes(days: int = DEFAULT_LOOKBACK_DAYS):
         s.total_time,
         s.avg_time,
         s.max_time,
+        s.timed_runs,
         s.run_count,
         t.trend
     FROM stats s
@@ -325,14 +311,21 @@ def longest_chain(start: dict, end: dict, edges, tolerance: float = 1.0) -> list
 
 
 def chain_impact(durations, edges, reduction):
-    """Shorten one model at a time. A parallel branch can become the longest."""
+    """Return chain length, reductions and the longest model on each limiting branch."""
     start, end = replay_schedule(durations, edges)
     if len(end) != len(durations) or not end:
-        return None, {}
+        return None, {}, {}
     length = max(end.values())
-    impact = {}
-    for uid in longest_chain(start, end, edges, tolerance=0):
+    chain = longest_chain(start, end, edges, tolerance=0)
+    impact, limits = {}, {}
+    for uid in chain:
         faster = {**durations, uid: durations[uid] * (1 - reduction)}
-        _, revised = replay_schedule(faster, edges)
+        starts, revised = replay_schedule(faster, edges)
         impact[uid] = max(0, length - max(revised.values()))
-    return length, impact
+        if impact[uid] + 1e-6 < durations[uid] * reduction:
+            alternate = longest_chain(starts, revised, edges, tolerance=0)
+            # Exclude steps shared by both paths, especially a common final model.
+            branch = [key for key in alternate if key not in chain]
+            if branch:
+                limits[uid] = max(branch, key=durations.get)
+    return length, impact, limits

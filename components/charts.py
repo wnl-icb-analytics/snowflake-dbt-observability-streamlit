@@ -3,6 +3,8 @@
 import altair as alt
 import pandas as pd
 
+from components.formatting import elapsed_label
+
 
 def status_color(status: str) -> str:
     """Get color for status."""
@@ -134,14 +136,21 @@ def top_models_bar_chart(df: pd.DataFrame, height: int = 400) -> alt.Chart:
     if df.empty:
         return alt.Chart().mark_text().encode(text=alt.value("No data"))
 
+    minutes = df["TOTAL_TIME"].max() >= 60
+    data = df.assign(
+        DURATION=df["TOTAL_TIME"] / (60 if minutes else 1),
+        TOTAL=df["TOTAL_TIME"].map(elapsed_label),
+        AVERAGE=df["AVG_TIME"].map(elapsed_label),
+    )
     chart = (
-        alt.Chart(df)
+        alt.Chart(data)
         .mark_bar()
         .encode(
             y=alt.Y("NAME:N", title=None, sort="-x", axis=alt.Axis(labelLimit=380)),
-            x=alt.X("TOTAL_TIME:Q", title="Total Execution Time (s)"),
+            x=alt.X("DURATION:Q", title="Total model time (minutes)" if minutes else "Total model time (seconds)"),
             color=alt.value("#4a90d9"),
-            tooltip=["NAME:N", "TOTAL_TIME:Q", "AVG_TIME:Q", "RUN_COUNT:Q"],
+            tooltip=[alt.Tooltip("NAME:N", title="Model"), alt.Tooltip("TOTAL:N", title="Total"),
+                     alt.Tooltip("AVERAGE:N", title="Average"), alt.Tooltip("RUN_COUNT:Q", title="Runs")],
         )
         .properties(height=height)
     )

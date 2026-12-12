@@ -1,8 +1,10 @@
+from unittest.mock import Mock
+
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from components import charts, detail, explorer, ui
-from components.formatting import warning_age
+from components.formatting import elapsed_label, warning_age
 from components.issue_cards import describe_test_warning
 from page_modules.alerts import _calculate_test_resolution_metrics
 from page_modules.home import _warning_table
@@ -21,16 +23,42 @@ def test_build_labels_use_uk_start_and_end_not_generated_time():
 
 def test_parallel_paths_limit_the_effect_of_a_faster_model():
     durations = {"a": 100, "b": 95, "end": 40}
-    length, impact = chain_impact(durations, [("end", "a"), ("end", "b")], 0.25)
-    assert length == 140
-    assert impact == {"a": 5, "end": 10}
+    edges = [("end", "a"), ("end", "b")]
+    for cut in (0.25, 0.5):
+        length, impact, limits = chain_impact(durations, edges, cut)
+        assert length == 140
+        assert impact == {"a": 5, "end": 40 * cut}
+        assert limits == {"a": "b"}
+    _, impact, limits = chain_impact(durations, edges, 0.02)
+    assert impact["a"] == 2 and limits == {}
     assert durations["a"] == 100
 
 
 def test_equal_paths_and_cycles_do_not_claim_savings():
-    _, impact = chain_impact({"a": 100, "b": 100}, [], 0.5)
+    _, impact, limits = chain_impact({"a": 100, "b": 100}, [], 0.5)
     assert not any(impact.values())
-    assert chain_impact({"a": 1, "b": 1}, [("a", "b"), ("b", "a")], 0.5) == (None, {})
+    assert limits == {"a": "b"}
+    assert chain_impact({"a": 1, "b": 1}, [("a", "b"), ("b", "a")], 0.5) == (None, {}, {})
+
+
+def test_performance_opens_with_the_whole_project_and_no_build_queries(monkeypatch):
+    from page_modules import performance
+
+    models = pd.DataFrame([
+        ("model.x.a", "a", "x", 90, 30, 40, 3, 3, [30]),
+        ("model.x.b", "b", "x", 10, 10, 10, 2, 1, [10]),
+    ], columns=["UNIQUE_ID", "NAME", "SCHEMA_NAME", "TOTAL_TIME", "AVG_TIME", "MAX_TIME",
+                "RUN_COUNT", "TIMED_RUNS", "TREND"])
+    monkeypatch.setattr(performance, "get_model_runtimes", lambda days: models)
+    monkeypatch.setattr(performance, "get_slowdowns", lambda days: pd.DataFrame())
+    get_invocations = Mock()
+    monkeypatch.setattr(performance, "get_invocations", get_invocations)
+    at = AppTest.from_string("from page_modules.performance import render; render()").run()
+    assert not at.exception and not at.select_slider
+    get_invocations.assert_not_called()
+    assert [m.value for m in at.metric] == ["1m 40s", "5", "2", "25.0s"]
+    assert [s.value for s in at.subheader] == ["Slowdowns (0)", "Top 15 by total time", "All models"]
+    assert len(at.dataframe[0].value) == 2
 
 
 def test_performance_shows_all_flagged_models_without_a_toggle(monkeypatch):
@@ -328,6 +356,54 @@ def test_failure_groups_keep_warnings_and_skips_separate(monkeypatch):
         assert app.text[0].value == names
 
 
+def test_elapsed_labels_keep_short_waits_and_round_long_totals():
+    assert [elapsed_label(v) for v in (None, float("nan"), 0, .01, 32.21, 59.99, 964, 3599.9, 49414.8, 75685.4)] == [
+        "", "", "0s", "<0.1s", "32.2s", "1m 00s", "16m 04s", "1h 00m", "13h 44m", "21h 01m",
+    ]
+
+
+def test_warehouse_comparisons_exclude_mixed_runs_and_partial_credits(monkeypatch):
+    from services import compute_service
+
+    data = pd.DataFrame([
+        ("a", "Medium", 1, 150, 2, 1.2), ("b", "Medium", 1, 250, 1, 0.2),
+        ("c", "Medium", 2, 1200, 2, 7.0), ("c", "Large", 2, 1200, 2, 3.0),
+    ], columns=["INVOCATION_ID", "WAREHOUSE_SIZE", "SIZE_COUNT", "ELAPSED_S", "ATTRIBUTED", "CREDITS"])
+    data = data.assign(JOB_TYPE="daily", SELECTION_ID="build", STATEMENTS=2, QUEUE_S=6.0, COMPUTE_S=100.0,
+                       SCAN_GB=20, LOCAL_GB=1, REMOTE_GB=0, REFRESHED_AT=pd.Timestamp("2026-11-01"))
+    monkeypatch.setattr(compute_service, "warehouse_runs", lambda days: data)
+    app = AppTest.from_string("from page_modules import compute; compute.render()")
+    app.session_state["section_compute"] = "Warehouse sizes"
+    app.run()
+    assert not app.exception
+    summary, totals = [frame.value for frame in app.dataframe]
+    assert len(summary) == 1 and summary.iloc[0]["ELAPSED_S"] == 200
+    assert summary.iloc[0]["CREDITS"] == 1.2 and summary.iloc[0]["AVG_WAIT"] == 3
+    assert totals["CREDITS"].sum() == 11.4
+    assert "Only **Medium**" in app.markdown[0].value
+    data.loc[1, "WAREHOUSE_SIZE"] = "Large"
+    app.get("button_group")[0].set_value(["Warehouse sizes"])
+    app.run()
+    assert not app.exception
+    assert len(app.dataframe[0].value) == 2
+    assert app.dataframe[0].value["CREDITS"].isna().sum() == 1
+
+
+def test_staging_review_labels_build_counts_and_source_time(monkeypatch):
+    from services import compute_service
+
+    data = pd.DataFrame([{"NAME": "stg_example", "DAILY_BUILDS": 6, "UNCHANGED": 5, "INPUTS": 3,
+                          "SECONDS": 964, "LAST_INPUT_CHANGE_UTC": "2026-07-01 00:00:00"}])
+    monkeypatch.setattr(compute_service, "unchanged_inputs", lambda days: data)
+    app = AppTest.from_string("from page_modules import compute; compute.render()")
+    app.session_state["section_compute"] = "Unchanged inputs"
+    app.run()
+    assert not app.exception
+    assert "5 of 6 daily builds flagged across 3 source tables" in app.markdown[1].value
+    assert "16m 04s" in app.markdown[1].value
+    assert app.dataframe[0].value.iloc[0]["LAST_INPUT_CHANGE_UTC"].hour == 1
+
+
 def test_compute_credit_share_keeps_unattributed_rows(monkeypatch):
     from services import compute_service
 
@@ -421,6 +497,7 @@ def test_no_owner_fallback_without_viewer_connection(monkeypatch):
     monkeypatch.setattr(database, "run_query", forbidden)
     monkeypatch.setattr(database.st, "session_state", {})
     assert compute_service.compute_summary(7) is None
+    assert compute_service.warehouse_runs(7) is None
     assert compute_service.compute_history("model.x.some", 7) is None
     assert compute_service.repeated_reads(7) is None
 

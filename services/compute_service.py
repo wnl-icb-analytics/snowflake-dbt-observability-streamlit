@@ -5,11 +5,10 @@ from database import compute_query, optional_query
 from services.jobs_service import job_type_sql
 
 
-def compute_summary(days, by_warehouse=False):
-    dimension = "c.warehouse_size" if by_warehouse else "c.unique_id"
+def compute_summary(days):
     return compute_query(
         f"""
-        SELECT {dimension}, {job_type_sql()} AS job_type,
+        SELECT c.unique_id, {job_type_sql()} AS job_type,
             BOOLOR_AGG(c.removed) AS removed, MAX(c.refreshed_at) AS refreshed_at,
             COUNT(DISTINCT c.invocation_id) AS builds,
             SUM(c.statements) AS statements, SUM(c.attributed) AS attributed,
@@ -20,6 +19,30 @@ def compute_summary(days, by_warehouse=False):
         JOIN {ELEMENTARY_SCHEMA}.dbt_invocations i USING (invocation_id)
         WHERE c.run_at >= DATEADD(day, ?, SYSDATE())
         GROUP BY 1, 2 ORDER BY credits DESC NULLS LAST
+    """,
+        (-days,),
+    )
+
+
+def warehouse_runs(days):
+    """Keep mixed-size invocations in spend totals but out of size comparisons."""
+    return compute_query(
+        f"""
+        SELECT c.invocation_id, c.warehouse_size, {job_type_sql()} AS job_type,
+            CONCAT_WS(' ', i.command, IFF(i.full_refresh, '--full-refresh', ''),
+                COALESCE('--selector ' || NULLIF(i.yaml_selector, ''), ''),
+                COALESCE('--select ' || NULLIF(i.selected, ''), '')) AS selection_id,
+            COUNT(*) OVER (PARTITION BY c.invocation_id) AS size_count,
+            MAX(c.refreshed_at) AS refreshed_at, MAX(c.run_at) AS run_at,
+            MAX(DATEDIFF(second, i.run_started_at::timestamp_ntz, i.run_completed_at::timestamp_ntz)) AS elapsed_s,
+            SUM(c.statements) AS statements, SUM(c.attributed) AS attributed,
+            SUM(c.credits) AS credits, SUM(c.scan_gb) AS scan_gb,
+            SUM(c.local_gb) AS local_gb, SUM(c.remote_gb) AS remote_gb,
+            SUM(c.queue_s) AS queue_s, SUM(c.compute_s) AS compute_s
+        FROM {ELEMENTARY_SCHEMA}.dbt_node_compute c
+        JOIN {ELEMENTARY_SCHEMA}.dbt_invocations i USING (invocation_id)
+        WHERE c.run_at >= DATEADD(day, ?, SYSDATE())
+        GROUP BY 1, 2, 3, 4 ORDER BY run_at DESC
     """,
         (-days,),
     )
@@ -42,19 +65,27 @@ def compute_history(unique_id, days):
 
 
 def repeated_reads(days):
+    """Classify overlap per consumer and invocation before filtering for repeated views."""
     return compute_query(
         f"""
-        WITH builds AS (
+        WITH refs AS (
+            SELECT *, COUNT(*) OVER (PARTITION BY invocation_id, consumer_id) AS tracked_views
+            FROM {ELEMENTARY_SCHEMA}.dbt_view_reads
+            WHERE run_at >= DATEADD(day, ?, SYSDATE())
+        ), builds AS (
             SELECT unique_id, invocation_id, BOOLOR_AGG(removed) AS removed, MAX(refreshed_at) AS refreshed_at,
                 COUNT(DISTINCT consumer_id) AS consumers,
-                SUM(statements) AS statements, SUM(scan_gb) AS scan_gb
-            FROM {ELEMENTARY_SCHEMA}.dbt_view_reads
-            WHERE run_at >= DATEADD(day, ?, SYSDATE()) GROUP BY 1, 2
+                SUM(statements) AS statements,
+                SUM(IFF(tracked_views = 1, scan_gb, 0)) AS single_gb,
+                SUM(IFF(tracked_views > 1, scan_gb, 0)) AS shared_gb
+            FROM refs GROUP BY 1, 2
         )
         SELECT unique_id, BOOLOR_AGG(removed) AS removed, MAX(refreshed_at) AS refreshed_at,
             COUNT(*) AS builds, COUNT_IF(statements > 1) AS repeated,
-            MAX(consumers) AS max_consumers, SUM(statements) AS reads, SUM(scan_gb) AS scan_gb
-        FROM builds GROUP BY 1 HAVING COUNT_IF(statements > 1) > 0 ORDER BY scan_gb DESC
+            MAX(consumers) AS max_consumers, SUM(statements) AS statements, SUM(statements - 1) AS repeat_reads,
+            SUM(single_gb) AS single_gb, SUM(shared_gb) AS shared_gb,
+            SUM(shared_gb) / NULLIF(SUM(shared_gb + single_gb), 0) AS shared_share
+        FROM builds GROUP BY 1 HAVING COUNT_IF(statements > 1) > 0 ORDER BY repeat_reads DESC, unique_id
     """,
         (-days,),
     )
@@ -138,7 +169,7 @@ def unchanged_inputs(days):
             and i.run_started_at::timestamp_ntz >= dateadd(day, ?, sysdate())
     ),
     daily as (
-        select h.unique_id, h.execution_time, x.inputs,
+        select h.unique_id, h.execution_time, x.inputs, x.last_input_change_utc,
             x.inputs = x.mapped_tables
             and x.snapshot_utc between dateadd(hour, -2, sysdate()) and sysdate()
             and x.snapshot_utc >= h.started_utc
@@ -148,7 +179,7 @@ def unchanged_inputs(days):
             and (h.selected like '+tag:daily source:olids+ %' or h.yaml_selector = 'daily_reuse')
             and not h.full_refresh and h.status = 'success'
     )
-    select d.unique_id, m.name, d.inputs, count(*) as daily_builds,
+    select d.unique_id, m.name, d.inputs, d.last_input_change_utc, count(*) as daily_builds,
         count_if(d.unchanged_inputs) as unchanged,
         sum(iff(d.unchanged_inputs, d.execution_time, 0)) as seconds
     from daily d join models m on m.unique_id = d.unique_id

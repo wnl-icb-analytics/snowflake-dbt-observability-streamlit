@@ -4,6 +4,8 @@ empty states."""
 import pandas as pd
 import streamlit as st
 
+from components.formatting import elapsed_label
+
 DATETIME_FORMAT = "YYYY-MM-DD HH:mm"
 
 
@@ -39,13 +41,13 @@ def contains(df: pd.DataFrame, columns, term: str) -> pd.DataFrame:
     return df[mask]
 
 
-def table(df: pd.DataFrame, *, key: str, columns: dict, height="auto", noun: str | None = None):
+def table(df: pd.DataFrame, *, key: str, columns: dict, height="auto", noun: str | None = None, durations=()):
     """Single-row-selectable table. columns maps source column -> column_config
     (or a label string); only these columns are shown, in this order. Missing
     text shows as a blank cell. Returns the selected row (Series) or None."""
     if noun:
         st.caption(f"{len(df):,} {noun} · select a row to open it")
-    shown, config = display_frame(df, columns)
+    shown, config = display_frame(df, columns, durations=durations)
     event = st.dataframe(
         shown,
         key=key,
@@ -61,7 +63,7 @@ def table(df: pd.DataFrame, *, key: str, columns: dict, height="auto", noun: str
     return df.iloc[rows[0]] if rows else None
 
 
-def display_frame(df: pd.DataFrame, columns: dict):
+def display_frame(df: pd.DataFrame, columns: dict, *, durations=()):
     """(frame, column_config) for st.dataframe. columns maps source column ->
     column_config or a label string (shown as text). Missing text shows as a
     blank cell (the grid renders it as "None"); number and date columns keep
@@ -75,6 +77,9 @@ def display_frame(df: pd.DataFrame, columns: dict):
         values = shown[col]
         if values.dtype == object and values.dropna().map(lambda v: isinstance(v, str)).all():
             shown[col] = values.fillna("")
+    if durations:
+        # Keep the seconds numeric for sorting and change only the displayed text.
+        shown = shown.style.format({key: elapsed_label for key in durations})
     return shown, config
 
 
