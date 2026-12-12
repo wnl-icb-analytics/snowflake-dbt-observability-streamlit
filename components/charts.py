@@ -3,6 +3,8 @@
 import altair as alt
 import pandas as pd
 
+from components.formatting import elapsed_label
+
 
 def status_color(status: str) -> str:
     """Get color for status."""
@@ -83,15 +85,10 @@ def row_count_change_chart(df: pd.DataFrame, height: int = 250) -> alt.Chart:
     if df.empty or len(df) < 2:
         return alt.Chart().mark_text().encode(text=alt.value("Not enough data"))
 
-    # Prepare data: get first and last row count per day
     df = df.sort_values("RUN_STARTED_AT").copy()
     df["DATE"] = pd.to_datetime(df["RUN_STARTED_AT"]).dt.date
 
-    # For each day, get the net change (last count - first count of previous day)
-    daily = df.groupby("DATE").agg(
-        FIRST_COUNT=("ROW_COUNT", "first"),
-        LAST_COUNT=("ROW_COUNT", "last"),
-    ).reset_index()
+    daily = df.groupby("DATE", as_index=False).agg(LAST_COUNT=("ROW_COUNT", "last"))
     daily["DATE"] = pd.to_datetime(daily["DATE"])
 
     # Calculate change from previous day's last count
@@ -103,10 +100,16 @@ def row_count_change_chart(df: pd.DataFrame, height: int = 250) -> alt.Chart:
     if daily.empty:
         return alt.Chart().mark_text().encode(text=alt.value("Not enough data"))
 
-    # Bar chart with conditional coloring
-    bars = alt.Chart(daily).mark_bar().encode(
-        x=alt.X("DATE:T", title="Date"),
-        y=alt.Y("CHANGE:Q", title="Row Change"),
+    # Size bars relative to a calendar day, keeping gaps for days without runs.
+    dates = pd.date_range(daily["DATE"].min(), daily["DATE"].max())
+    width = 40 if len(dates) < 5 else {"band": 0.62}
+    midpoints = [date.isoformat() for date in dates + pd.Timedelta(hours=12)]
+    bars = alt.Chart(daily).mark_bar(width=width, cornerRadius=2).encode(
+        x=alt.X(
+            "yearmonthdate(DATE):T", title="Date",
+            axis=alt.Axis(values=midpoints, format="%d %b", labelOverlap="greedy", labelFlush=False),
+        ),
+        y=alt.Y("CHANGE:Q", title="Row Change", stack=None),
         color=alt.condition(
             alt.datum.CHANGE >= 0,
             alt.value("#28a745"),
@@ -128,19 +131,62 @@ def row_count_change_chart(df: pd.DataFrame, height: int = 250) -> alt.Chart:
     return (bars + zero_line).properties(height=height)
 
 
+def path_comparison_chart(original, other, chosen, faster, names, times):
+    """Lay out dependency paths on the same elapsed-time axis."""
+    paths = [("Original", original), ("Shortened", original)]
+    if other:
+        paths.append(("Other path", other))
+    blocks = []
+    for label, path in paths:
+        start = 0.0
+        for model in path:
+            seconds = times[model]
+            if label == "Shortened" and model == chosen:
+                seconds *= 1 - faster / 100
+            end = start + seconds
+            group = "Selected model" if model == chosen else "Other path" if label == "Other path" else "Rest of path"
+            blocks.append({"Path": label, "Model": names[model], "Group": group,
+                           "Start": start / 60, "End": end / 60,
+                           "Duration": elapsed_label(seconds), "Finish": elapsed_label(end)})
+            start = end
+    data = pd.DataFrame(blocks)
+    axis = alt.Scale(domain=[0, max(0.1, data["End"].max() * 1.18)])
+    order = [label for label, _ in paths]
+    bars = alt.Chart(data).mark_bar(size=30, strokeWidth=1, strokeOpacity=0.45, stroke="white").encode(
+        x=alt.X("Start:Q", title="Minutes since start", scale=axis),
+        x2="End:Q",
+        y=alt.Y("Path:N", sort=order, title=None),
+        color=alt.Color("Group:N", title=None, legend=alt.Legend(orient="bottom")),
+        tooltip=["Model:N", "Duration:N", "Finish:N"],
+    )
+    labels = alt.Chart(data.groupby("Path", as_index=False).tail(1)).mark_text(
+        align="left", dx=6
+    ).encode(x="End:Q", y=alt.Y("Path:N", sort=order, title=None), text="Finish:N")
+    finish = data.loc[data["Path"] != "Original", "End"].max()
+    rule = alt.Chart(pd.DataFrame({"Finish": [finish]})).mark_rule(strokeDash=[5, 4]).encode(x="Finish:Q")
+    return (bars + labels + rule).properties(height=52 * len(paths))
+
+
 def top_models_bar_chart(df: pd.DataFrame, height: int = 400) -> alt.Chart:
     """Horizontal bar chart for slowest models."""
     if df.empty:
         return alt.Chart().mark_text().encode(text=alt.value("No data"))
 
+    minutes = df["TOTAL_TIME"].max() >= 60
+    data = df.assign(
+        DURATION=df["TOTAL_TIME"] / (60 if minutes else 1),
+        TOTAL=df["TOTAL_TIME"].map(elapsed_label),
+        AVERAGE=df["AVG_TIME"].map(elapsed_label),
+    )
     chart = (
-        alt.Chart(df)
+        alt.Chart(data)
         .mark_bar()
         .encode(
-            y=alt.Y("NAME:N", title="Model", sort="-x"),
-            x=alt.X("TOTAL_TIME:Q", title="Total Execution Time (s)"),
+            y=alt.Y("NAME:N", title=None, sort="-x", axis=alt.Axis(labelLimit=380)),
+            x=alt.X("DURATION:Q", title="Total model time (minutes)" if minutes else "Total model time (seconds)"),
             color=alt.value("#4a90d9"),
-            tooltip=["NAME:N", "TOTAL_TIME:Q", "AVG_TIME:Q", "RUN_COUNT:Q"],
+            tooltip=[alt.Tooltip("NAME:N", title="Model"), alt.Tooltip("TOTAL:N", title="Total"),
+                     alt.Tooltip("AVERAGE:N", title="Average"), alt.Tooltip("RUN_COUNT:Q", title="Runs")],
         )
         .properties(height=height)
     )
@@ -194,11 +240,8 @@ def test_status_history_chart(df: pd.DataFrame, height: int = 140) -> alt.Chart:
     if df.empty:
         return alt.Chart().mark_text().encode(text=alt.value("No data"))
 
-    status_order = ["pass", "warn", "fail", "error"]
-    color_scale = alt.Scale(
-        domain=status_order,
-        range=["#28a745", "#ffc107", "#dc3545", "#dc3545"],
-    )
+    status_order = ["pass", "warn", "fail", "error", "skipped"]
+    color_scale = alt.Scale(domain=status_order)
 
     chart = (
         alt.Chart(df)

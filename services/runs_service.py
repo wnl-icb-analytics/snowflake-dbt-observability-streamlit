@@ -1,7 +1,7 @@
 """Run/invocation queries for the Runs page."""
 
+from config import DEFAULT_LOOKBACK_DAYS, ELEMENTARY_SCHEMA, RUNS_LIMIT
 from database import run_query
-from config import ELEMENTARY_SCHEMA, DEFAULT_LOOKBACK_DAYS, RUNS_LIMIT
 from services.jobs_service import (
     BUILT_TYPES,
     hide_compile_show_sql,
@@ -25,7 +25,8 @@ def get_invocations(days: int = DEFAULT_LOOKBACK_DAYS, limit: int = RUNS_LIMIT, 
         i.command,
         i.target_name,
         i.dbt_user,
-        i.selected,
+        COALESCE(i.yaml_selector, i.selected) AS selected,
+        i.yaml_selector,
         {job_columns_sql()},
         TRY_PARSE_JSON(i.target_adapter_specific_fields):warehouse::VARCHAR as warehouse,
         TIMESTAMPDIFF('second', TRY_TO_TIMESTAMP(i.run_started_at), TRY_TO_TIMESTAMP(i.run_completed_at)) as duration_seconds,
@@ -52,7 +53,8 @@ def get_invocation_details(invocation_id: str):
         i.command,
         i.target_name,
         i.dbt_user,
-        i.selected,
+        COALESCE(i.yaml_selector, i.selected) AS selected,
+        i.yaml_selector,
         i.dbt_version,
         i.job_url,
         NULLIF(i.job_run_id, '') as job_run_id,

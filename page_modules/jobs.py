@@ -8,7 +8,14 @@ import streamlit as st
 from components import nav, ui
 from components.formatting import format_hours, run_status_label, to_datetime
 from config import JOB_GRACE_HOURS, JOB_SCHEDULES, JOB_SLOT_WINDOW_HOURS
-from services.jobs_service import JOB_LABELS, commit_url, job_label, job_report, run_links, trigger_label
+from services.jobs_service import (
+    JOB_LABELS,
+    commit_url,
+    job_label,
+    job_report,
+    run_links,
+    trigger_label,
+)
 
 _JOB_KEY = "jobs_selected_job"
 _OUTCOME_COLORS = {"Passed": "#28a745", "Warnings": "#ffc107", "Skipped": "#6c757d", "Failed": "#dc3545"}
@@ -43,7 +50,7 @@ def render():
     ui.page_header(
         "Jobs",
         f"dbt runs grouped by GitHub Actions job over the last {days} days. Times are UK time; "
-        "schedules are the cron times in UTC from dbt-scheduled.yml. Elementary records a run when it finishes.",
+        "Snowflake dispatches scheduled jobs. Dispatches can also be manual. Elementary records a run when it finishes.",
     )
 
     runs, summary, missing = job_report(days)
@@ -51,16 +58,16 @@ def render():
     outcome_by_run = dict(zip(runs["MAIN_INVOCATION_ID"], runs["OUTCOME_LABEL"]))
     summary["LAST_OUTCOME"] = summary["LAST_INVOCATION_ID"].map(outcome_by_run)
 
-    scheduled = runs[runs["TRIGGER_TYPE"] == "schedule"]
+    scheduled = runs[runs["SLOT"].notna()]
     github = runs[runs["TRIGGER_TYPE"] != "local"]
     median_delay = scheduled["DELAY_H"].median()
     ui.metric_row([
-        ("Scheduled runs", len(scheduled)),
+        ("Matched runs", len(scheduled)),
         ("Missing runs", len(missing), {"help": f"Scheduled slots with no run {JOB_GRACE_HOURS}h later"}),
         ("Failed job runs", int(github["FAILED"].sum()),
          {"help": "GitHub job runs with a failed model, seed, snapshot or test"}),
         ("Median start delay", format_hours(median_delay) if pd.notna(median_delay) else "N/A",
-         {"help": "Scheduled runs: dbt start time minus the cron time"}),
+         {"help": "Matched runs: dbt start time minus the scheduled time"}),
     ])
 
     _render_summary(summary)
@@ -73,9 +80,9 @@ def _render_summary(summary: pd.DataFrame):
     st.subheader("Jobs")
     st.caption(
         "Success = no failed model, seed, snapshot or test (warnings allowed). "
-        "Delay = dbt start minus the scheduled time, for scheduled runs. "
+        "Delay = dbt start minus the scheduled time, for matched runs. "
         f"A slot is filled by a scheduled run of the job starting within {JOB_SLOT_WINDOW_HOURS}h after it, "
-        "else by a manual run of the job in that window (a re-run of a missed build). "
+        "else by a workflow dispatch in that window. "
         f"It is missing when no run has filled it and {JOB_GRACE_HOURS}h have passed; "
         "due slots are still inside that grace period. Select a job to see its history below."
     )
@@ -158,9 +165,9 @@ def _render_history(runs: pd.DataFrame):
     if is_scheduled:
         columns["SLOT"] = ui.datetime_column("Slot")
         columns["FILLED_BY"] = st.column_config.TextColumn(
-            "Filled by", help="Schedule, or a manual run of this job when no scheduled run filled the slot",
+            "Filled by", help="Schedule, or a dispatch of this job when no scheduled run filled the slot",
         )
-        columns["DELAY_H"] = st.column_config.NumberColumn("Delay", format="%.1f h", help="Scheduled runs only")
+        columns["DELAY_H"] = st.column_config.NumberColumn("Delay", format="%.1f h", help="Matched runs only")
     columns["DURATION_MIN"] = st.column_config.NumberColumn("Duration", format="%.1f min")
     columns["TRIGGER_LABEL"] = "Trigger"
     if job in ("local", "manual", "other"):

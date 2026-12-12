@@ -9,7 +9,6 @@ when the app's role can't read them.
 """
 
 import pandas as pd
-from snowflake.snowpark.exceptions import SnowparkSQLException
 
 from config import (
     CONTENT_FRESHNESS_TABLE,
@@ -23,7 +22,7 @@ from config import (
     SOURCE_FRESHNESS_TABLE,
     SOURCE_TIMEZONE,
 )
-from database import run_query
+from database import optional_query, run_query
 
 FRESH = "Fresh"
 LATE = "Late"
@@ -32,19 +31,6 @@ UNKNOWN = "Unknown"
 NOT_TRACKED = "Not tracked"
 # Most to least urgent, for sorting and for a source's worst status.
 STATUS_ORDER = [LATE, NOT_UPDATING, UNKNOWN, FRESH, NOT_TRACKED]
-
-# Snowflake codes for "does not exist or not authorized" and "insufficient privileges".
-_ACCESS_ERROR_CODES = {2003, 3001}
-
-
-def _read(query: str, params: tuple = ()):
-    """run_query, or None when the role can't read an object in the query."""
-    try:
-        return run_query(query, params)
-    except SnowparkSQLException as exc:
-        if getattr(exc, "sql_error_code", None) in _ACCESS_ERROR_CODES:
-            return None
-        raise
 
 
 def _utc(ltz_expr: str) -> str:
@@ -186,7 +172,7 @@ def get_feeds():
     LEFT JOIN last_change lc ON lc.grain_key = f.data_lake_schema
     LEFT JOIN cadence c ON c.grain_key = f.data_lake_schema
     """
-    df = _read(query)
+    df = optional_query(query)
     if df is None:
         return None
     df = _localise(_with_status(df, df["TABLES"] > 0), "LAST_ROW_CHANGE", "NEWEST_ALTERED", "OLDEST_ALTERED", "SNAPSHOT_AT")
@@ -216,7 +202,7 @@ def get_objects():
     LEFT JOIN last_change lc ON lc.grain_key = o.data_lake_object_fqn
     LEFT JOIN cadence c ON c.grain_key = o.data_lake_object_fqn
     """
-    df = _read(query)
+    df = optional_query(query)
     if df is None:
         return None
     return _localise(_with_status(df, df["TABLE_TYPE"] == "BASE TABLE"), "LAST_ROW_CHANGE", "LAST_ALTERED")
@@ -241,7 +227,7 @@ def get_content_freshness():
         CASE freshness_status WHEN 'breached' THEN 0 WHEN 'past_expected' THEN 1 ELSE 2 END,
         source_schema
     """
-    df = _read(query)
+    df = optional_query(query)
     if df is None:
         return None
     df = df.copy()

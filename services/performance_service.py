@@ -3,7 +3,6 @@
 import heapq
 from collections import defaultdict, deque
 
-from database import run_query
 from config import (
     DEFAULT_LOOKBACK_DAYS,
     ELEMENTARY_SCHEMA,
@@ -12,22 +11,8 @@ from config import (
     SLOWDOWN_MIN_PRIOR_RUNS,
     SLOWDOWN_RATIO,
 )
-
-
-def get_runtime_summary(days: int = DEFAULT_LOOKBACK_DAYS):
-    """Total and average execution time of successful model runs."""
-    query = f"""
-    SELECT
-        SUM(execution_time) as total_execution_time,
-        COUNT(*) as total_runs,
-        AVG(execution_time) as avg_execution_time,
-        COUNT(DISTINCT unique_id) as models_run
-    FROM {ELEMENTARY_SCHEMA}.dbt_run_results
-    WHERE generated_at >= DATEADD(day, -{days}, SYSDATE())
-    AND status = 'success'
-    AND resource_type = 'model'
-    """
-    return run_query(query)
+from database import run_query
+from services.jobs_service import job_columns_sql
 
 
 def get_model_runtimes(days: int = DEFAULT_LOOKBACK_DAYS):
@@ -62,6 +47,7 @@ def get_model_runtimes(days: int = DEFAULT_LOOKBACK_DAYS):
             SUM(execution_time) as total_time,
             AVG(execution_time) as avg_time,
             MAX(execution_time) as max_time,
+            COUNT(execution_time) as timed_runs,
             COUNT(*) as run_count
         FROM runs
         GROUP BY unique_id
@@ -73,6 +59,7 @@ def get_model_runtimes(days: int = DEFAULT_LOOKBACK_DAYS):
         s.total_time,
         s.avg_time,
         s.max_time,
+        s.timed_runs,
         s.run_count,
         t.trend
     FROM stats s
@@ -99,10 +86,13 @@ def get_slowdowns(days: int = DEFAULT_LOOKBACK_DAYS):
             r.invocation_id,
             r.execution_time,
             r.generated_at,
-            TRY_TO_TIMESTAMP(r.generated_at) as ran_at,
+            i.run_started_at::timestamp_ntz as ran_at,
+            i.run_completed_at::timestamp_ntz as finished_at,
+            i.target_name,
             COALESCE(i.command, '') as command,
-            COALESCE(i.selected, '') as selected,
-            ROW_NUMBER() OVER (PARTITION BY r.unique_id ORDER BY r.generated_at DESC) as rn
+            COALESCE(i.yaml_selector, i.selected, '') as selected,
+            i.full_refresh,
+            ROW_NUMBER() OVER (PARTITION BY r.unique_id ORDER BY i.run_started_at DESC, r.invocation_id) as rn
         FROM {ELEMENTARY_SCHEMA}.dbt_run_results r
         JOIN {ELEMENTARY_SCHEMA}.dbt_invocations i ON i.invocation_id = r.invocation_id
         WHERE r.resource_type = 'model'
@@ -120,14 +110,17 @@ def get_slowdowns(days: int = DEFAULT_LOOKBACK_DAYS):
             ON l.unique_id = r.unique_id
             AND l.command = r.command
             AND l.selected = r.selected
-        WHERE r.rn > 1 AND r.ran_at >= DATEADD(day, -{SLOWDOWN_BASELINE_DAYS}, l.ran_at)
+            AND EQUAL_NULL(l.target_name, r.target_name)
+            AND EQUAL_NULL(l.full_refresh, r.full_refresh)
+        WHERE r.rn > 1 AND r.finished_at <= l.ran_at
+          AND r.ran_at >= DATEADD(day, -{SLOWDOWN_BASELINE_DAYS}, l.ran_at)
         GROUP BY r.unique_id
     ),
     flagged AS (
         SELECT l.*, b.median_time, b.prior_runs
         FROM latest l
         JOIN baseline b ON b.unique_id = l.unique_id
-        WHERE b.prior_runs >= {SLOWDOWN_MIN_PRIOR_RUNS}
+        WHERE b.prior_runs >= {SLOWDOWN_MIN_PRIOR_RUNS} AND b.median_time > 0
         AND l.execution_time >= {SLOWDOWN_RATIO} * b.median_time
         AND l.execution_time - b.median_time >= {SLOWDOWN_MIN_EXTRA_SECONDS}
     ),
@@ -147,6 +140,10 @@ def get_slowdowns(days: int = DEFAULT_LOOKBACK_DAYS):
         f.generated_at,
         f.command,
         f.selected,
+        i.run_started_at,
+        i.run_completed_at,
+        i.target_name,
+        {job_columns_sql()},
         s.run_models,
         f.execution_time as latest_time,
         f.median_time,
@@ -154,11 +151,42 @@ def get_slowdowns(days: int = DEFAULT_LOOKBACK_DAYS):
         f.execution_time - f.median_time as extra_time,
         f.prior_runs
     FROM flagged f
+    JOIN {ELEMENTARY_SCHEMA}.dbt_invocations i ON i.invocation_id = f.invocation_id
     JOIN run_size s ON s.invocation_id = f.invocation_id
     LEFT JOIN {ELEMENTARY_SCHEMA}.dbt_models m ON m.unique_id = f.unique_id
     ORDER BY extra_time DESC
     """
     return run_query(query)
+
+
+def get_build_models(invocation_id):
+    """Completed models and their earlier successful runs with the same workload."""
+    return run_query(f"""
+        WITH chosen AS (
+            SELECT * FROM {ELEMENTARY_SCHEMA}.dbt_invocations WHERE invocation_id = ?
+        ), prior AS (
+            SELECT r.unique_id, MEDIAN(r.execution_time) AS median_time, COUNT(r.execution_time) AS prior_runs
+            FROM chosen b
+            JOIN {ELEMENTARY_SCHEMA}.dbt_invocations i
+              ON i.command = b.command AND i.target_name = b.target_name
+              AND COALESCE(i.yaml_selector, i.selected, '') = COALESCE(b.yaml_selector, b.selected, '')
+              AND EQUAL_NULL(i.full_refresh, b.full_refresh)
+              AND i.run_started_at::timestamp_ntz >= DATEADD(day, -{SLOWDOWN_BASELINE_DAYS}, b.run_started_at::timestamp_ntz)
+              AND i.run_completed_at::timestamp_ntz <= b.run_started_at::timestamp_ntz
+              AND i.invocation_id <> b.invocation_id
+            JOIN {ELEMENTARY_SCHEMA}.dbt_run_results r ON i.invocation_id = r.invocation_id
+            WHERE r.resource_type = 'model' AND r.status = 'success'
+            GROUP BY r.unique_id
+        )
+        SELECT r.unique_id, r.name, r.execution_time, prior.median_time,
+            COALESCE(prior.prior_runs, 0) AS prior_runs
+        FROM {ELEMENTARY_SCHEMA}.dbt_run_results r
+        JOIN chosen b ON b.invocation_id = r.invocation_id
+        LEFT JOIN prior ON prior.unique_id = r.unique_id
+        WHERE r.resource_type = 'model' AND r.status IN ('success', 'warn') AND r.execution_time >= 0
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY r.unique_id ORDER BY r.created_at DESC) = 1
+        ORDER BY r.unique_id
+    """, (invocation_id,))
 
 
 def get_run_model_edges(invocation_id: str):
@@ -276,7 +304,24 @@ def longest_chain(start: dict, end: dict, edges, tolerance: float = 1.0) -> list
         ]
         if not options:
             break
-        current = max(options, key=end.get)
+        current = max(options, key=lambda uid: (end[uid], uid))
         chain.append(current)
         seen.add(current)
     return chain[::-1]
+
+
+def chain_impact(durations, edges, reduction):
+    """Return chain length, reductions and the paths that take over after each cut."""
+    start, end = replay_schedule(durations, edges)
+    if len(end) != len(durations) or not end:
+        return None, {}, {}
+    length = max(end.values())
+    chain = longest_chain(start, end, edges, tolerance=0)
+    impact, limits = {}, {}
+    for uid in chain:
+        faster = {**durations, uid: durations[uid] * (1 - reduction)}
+        starts, revised = replay_schedule(faster, edges)
+        impact[uid] = max(0, length - max(revised.values()))
+        if impact[uid] + 1e-6 < durations[uid] * reduction:
+            limits[uid] = longest_chain(starts, revised, edges, tolerance=0)
+    return length, impact, limits

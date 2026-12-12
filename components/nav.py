@@ -7,7 +7,7 @@ the list. Streamlit 1.50 clears query params on page switches and has no
 per-page hidden flag, so detail views are not separate pages.
 """
 
-from typing import Callable
+from collections.abc import Callable
 
 import streamlit as st
 
@@ -27,12 +27,26 @@ def page(render: Callable, title: str, icon: str, detail_views: dict, *, default
     render(id) function. The URL path is the lower-cased title."""
 
     def body():
+        # Keep filters and sections while their widgets are off screen.
+        for key in list(st.session_state):
+            if key.startswith(("explore_", "section_", "workload_", "compare_")):
+                st.session_state[key] = st.session_state[key]
         target = detail_target()
         if target is None:
             render()
             return
         kind, value = target
-        if st.button(f"Back to {title}", icon=":material/arrow_back:", type="tertiary"):
+        trail = st.session_state.get("_trail", [])
+        if target in trail:
+            trail = trail[:trail.index(target) + 1]
+        else:
+            trail = [target]
+        st.session_state["_trail"] = trail
+        previous = trail[-2] if len(trail) > 1 else None
+        label = previous[0] if previous else title
+        if st.button(f"Back to {label}", icon=":material/arrow_back:", type="tertiary"):
+            if previous:
+                _set_detail(*previous)
             close_detail()
         detail_views[kind](value)
 
@@ -51,6 +65,9 @@ def detail_target():
 def _set_detail(kind: str | None = None, value: str | None = None):
     params = {k: v for k, v in st.query_params.to_dict().items() if k not in DETAIL_PARAMS}
     if kind:
+        trail = st.session_state.get("_trail", []) if detail_target() else []
+        if (kind, value) not in trail:
+            st.session_state["_trail"] = (trail + [(kind, value)])[-16:]
         params[kind] = str(value)
         params[DAYS_PARAM] = str(days())
     # One from_dict call = one history entry.

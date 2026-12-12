@@ -1,11 +1,12 @@
 """Test detail view - full view of a single test."""
 
-import pandas as pd
 import streamlit as st
 
-from components import nav, ui
+from components import detail, nav, ui
 from components.charts import test_status_history_chart
-from components.formatting import json_list, status_label, to_datetime
+from components.explorer import source_link
+from components.formatting import format_timestamp, json_list, status_label, to_datetime
+from components.issue_cards import render_test_issue_card
 from services.models_service import get_model_by_name
 from services.tests_service import get_test_details, get_test_run_history
 
@@ -32,54 +33,57 @@ def render(test_unique_id: str):
         f"tags {', '.join(tags)}" if tags else "",
     ]
     st.caption(" · ".join(p for p in meta if p))
-    if details.get("ORIGINAL_PATH"):
-        st.code(details["ORIGINAL_PATH"], language=None)
+    source_link(details.get("ORIGINAL_PATH"))
     if details.get("DESCRIPTION"):
         st.markdown(details["DESCRIPTION"])
 
     _render_model_link(details)
 
-    if details.get("TEST_PARAMS"):
-        with st.expander("Test parameters"):
-            st.json(details["TEST_PARAMS"])
-
-    history_df = get_test_run_history(test_unique_id, days)
-    if history_df.empty:
+    history = get_test_run_history(test_unique_id, days).copy()
+    history["AT"] = history["DETECTED_AT"]
+    runs = detail.executions(history)
+    if history.empty:
         ui.empty_state(f"No runs in the last {days} days")
-        return
+    else:
+        passed = runs["STATUS"].eq("pass")
+        failed = runs["STATUS"].isin(["fail", "error"])
+        ui.metric_row([
+            ("Latest", status_label(history.iloc[0]["STATUS"], dot=False)),
+            ("Pass rate", f"{passed.mean():.1%}" if len(runs) else "N/A"),
+            ("Executions", len(runs)), ("Failures in a row", int(failed.cumprod().sum())),
+            ("Median", detail.duration(runs["EXECUTION_TIME"])),
+            ("P95", detail.duration(runs["EXECUTION_TIME"], .95)),
+        ])
+        if not runs.empty:
+            streak = runs["STATUS"].eq(runs.iloc[0]["STATUS"]).cumprod().sum()
+            last_pass = format_timestamp(runs[passed].iloc[0]["AT"]) if passed.any() else "None in range"
+            st.caption(f"Last pass · {last_pass}  |  {runs.iloc[0]['STATUS'].title()} since "
+                       f"{format_timestamp(runs.iloc[int(streak) - 1]['AT'])} within {days} days  |  "
+                       f"{len(history) - len(runs)} skipped")
 
-    total_runs = len(history_df)
-    pass_runs = int((history_df["STATUS"] == "pass").sum())
-    latest = history_df.iloc[0]
-    ui.metric_row([
-        ("Last status", status_label(latest["STATUS"], dot=False)),
-        ("Pass rate", f"{pass_runs / total_runs * 100:.0f}%"),
-        (f"Runs ({days}d)", total_runs),
-        ("Passed", pass_runs),
-    ])
-
-    st.subheader("Run history")
-    runs = to_datetime(history_df.copy(), "DETECTED_AT")
-    if total_runs > 1:
-        st.altair_chart(test_status_history_chart(runs))
-    runs["STATUS_LABEL"] = runs["STATUS"].map(status_label)
-    selected = ui.table(
-        runs,
-        key="test_runs_table",
-        noun="runs",
-        columns={
-            "STATUS_LABEL": "Status",
-            "DETECTED_AT": ui.datetime_column("Run at"),
-            "FAILURES": st.column_config.NumberColumn("Failing rows", format="localized"),
-            "TEST_RESULTS_DESCRIPTION": st.column_config.TextColumn("Result", width="large"),
-        },
-    )
-    if selected is not None and pd.notna(selected["INVOCATION_ID"]):
-        nav.open_run(selected["INVOCATION_ID"])
-
-    if latest.get("TEST_RESULTS_QUERY"):
-        with st.expander("Test SQL (latest run)"):
-            st.code(latest["TEST_RESULTS_QUERY"], language="sql")
+    section = ui.section(["Overview", "Performance", "Runs", "Definition"], test_unique_id)
+    if section == "Definition":
+        if details.get("TEST_PARAMS"):
+            st.json(details["TEST_PARAMS"])
+        if not runs.empty and runs.iloc[0]["TEST_RESULTS_QUERY"]:
+            st.code(runs.iloc[0]["TEST_RESULTS_QUERY"], language="sql")
+        else:
+            st.caption("No SQL captured for the latest execution in this range.")
+    elif section == "Performance":
+        detail.performance(test_unique_id, history)
+    elif section == "Runs" and not history.empty:
+        detail.history_table(history, "test_history")
+    elif not history.empty:
+        if not runs.empty and runs.iloc[0]["STATUS"] in ("fail", "warn", "error"):
+            issue = {**details.to_dict(), **runs.iloc[0].to_dict()}
+            render_test_issue_card(issue, key_prefix="detail_test", show_link=False)
+        if len(history) > 1:
+            timeline = to_datetime(history.copy(), "DETECTED_AT")
+            st.altair_chart(test_status_history_chart(timeline))
+            if timeline["FAILURES"].notna().any():
+                st.line_chart(timeline, x="DETECTED_AT", y="FAILURES", y_label="Failing rows", height=180)
+        st.subheader("Recent runs")
+        detail.history_table(history.head(5), "test_recent")
 
 
 def _render_model_link(details):

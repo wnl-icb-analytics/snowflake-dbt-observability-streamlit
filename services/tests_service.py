@@ -1,72 +1,63 @@
 """Test result queries."""
 
+from config import DEFAULT_LOOKBACK_DAYS, ELEMENTARY_SCHEMA
 from database import run_query
-from config import ELEMENTARY_SCHEMA, DEFAULT_LOOKBACK_DAYS, FLAKY_TEST_THRESHOLD
+from services.jobs_service import job_type_sql
+
+# Generic tests can target any of the three relation types.
+TEST_PARENTS = " UNION ALL ".join(
+    f"SELECT unique_id, name, alias, database_name, schema_name FROM {ELEMENTARY_SCHEMA}.dbt_{kind}"
+    for kind in ("models", "seeds", "snapshots")
+)
 
 
-def get_tests_summary(days: int = DEFAULT_LOOKBACK_DAYS):
-    """
-    Get test summary with pass rate and flaky detection.
-    Only includes tests in the current manifest.
-    """
+def get_tests_summary(days: int = DEFAULT_LOOKBACK_DAYS, model_id=None):
+    """Start with the manifest so unexecuted tests remain searchable."""
     query = f"""
-    WITH test_stats AS (
-        SELECT
-            r.test_unique_id,
-            r.test_name,
-            r.test_type,
-            r.table_name,
-            r.schema_name,
-            r.status,
-            r.detected_at,
-            ROW_NUMBER() OVER (PARTITION BY r.test_unique_id ORDER BY r.detected_at DESC) as rn,
-            COUNT(*) OVER (PARTITION BY r.test_unique_id) as total_runs,
-            SUM(CASE WHEN r.status = 'pass' THEN 1 ELSE 0 END) OVER (PARTITION BY r.test_unique_id) as pass_count
+    WITH tests AS (
+        SELECT t.unique_id, COALESCE(t.short_name, t.name) AS test_name, t.test_column_name,
+            COALESCE(t.test_namespace, t.type) AS test_namespace, t.severity, m.name AS table_name,
+            COALESCE(m.schema_name, t.schema_name) AS schema_name, t.original_path
+        FROM {ELEMENTARY_SCHEMA}.dbt_tests t
+        LEFT JOIN ({TEST_PARENTS}) m ON m.unique_id = t.parent_model_unique_id
+        {"WHERE t.parent_model_unique_id = ?" if model_id else ""}
+    ), stats AS (
+        SELECT r.test_unique_id, MAX_BY(r.status, r.detected_at) AS latest_status,
+            MAX_BY(IFF(r.status <> 'skipped', r.status, NULL), IFF(r.status <> 'skipped', r.detected_at, NULL)) AS last_execution,
+            MAX(r.detected_at) AS last_run, COUNT_IF(r.status <> 'skipped') AS executions,
+            COUNT_IF(r.status = 'pass') AS passes, COUNT_IF(r.status IN ('fail', 'error')) AS failures,
+            COUNT_IF(r.status = 'warn') AS warnings, COUNT_IF(r.status = 'skipped') AS skips,
+            SUM(IFF(r.status <> 'skipped', d.execution_time, NULL)) AS total_time,
+            MEDIAN(IFF(r.status <> 'skipped', d.execution_time, NULL)) AS median_time
         FROM {ELEMENTARY_SCHEMA}.elementary_test_results r
+        JOIN tests t ON t.unique_id = r.test_unique_id
+        LEFT JOIN {ELEMENTARY_SCHEMA}.dbt_run_results d
+            ON d.unique_id = r.test_unique_id AND d.invocation_id = r.invocation_id
         WHERE r.detected_at >= DATEADD(day, -{days}, SYSDATE())
+        GROUP BY r.test_unique_id
     )
-    SELECT
-        s.test_unique_id,
-        s.test_name,
-        COALESCE(t.short_name, s.test_name) as short_name,
-        COALESCE(t.test_namespace, s.test_type) as test_namespace,
-        s.test_type,
-        s.table_name,
-        s.schema_name,
-        s.status as latest_status,
-        s.detected_at as last_run,
-        s.total_runs,
-        s.pass_count,
-        ROUND(s.pass_count::FLOAT / NULLIF(s.total_runs, 0), 3) as pass_rate,
-        CASE
-            WHEN (1 - s.pass_count::FLOAT / NULLIF(s.total_runs, 0)) >= {FLAKY_TEST_THRESHOLD}
-            AND s.total_runs >= 3
-            THEN TRUE ELSE FALSE
-        END as is_flaky
-    FROM test_stats s
-    JOIN {ELEMENTARY_SCHEMA}.dbt_tests t ON s.test_unique_id = t.unique_id
-    WHERE s.rn = 1
-    ORDER BY (s.pass_count::FLOAT / NULLIF(s.total_runs, 0)) ASC NULLS LAST, s.total_runs DESC
+    SELECT t.*, t.unique_id AS test_unique_id, COALESCE(s.latest_status, 'no_runs') AS latest_status,
+        s.last_run, s.last_execution, COALESCE(s.executions, 0) AS executions, s.passes / NULLIF(s.executions, 0) AS pass_rate,
+        COALESCE(s.failures, 0) AS failures, COALESCE(s.warnings, 0) AS warnings,
+        COALESCE(s.skips, 0) AS skips, s.total_time, s.median_time
+    FROM tests t LEFT JOIN stats s ON t.unique_id = s.test_unique_id
+    ORDER BY failures DESC, warnings DESC, t.test_name
     """
-    return run_query(query)
+    return run_query(query, (model_id,) if model_id else ())
 
 
 def get_test_run_history(test_unique_id: str, days: int = DEFAULT_LOOKBACK_DAYS):
-    """Get run history for a specific test."""
     query = f"""
-    SELECT
-        test_unique_id,
-        test_name,
-        invocation_id,
-        status,
-        failures,
-        detected_at,
-        test_results_description,
-        test_results_query
-    FROM {ELEMENTARY_SCHEMA}.elementary_test_results
-    WHERE test_unique_id = ?
-    AND detected_at >= DATEADD(day, -{days}, SYSDATE())
-    ORDER BY detected_at DESC
+    SELECT r.test_unique_id, r.test_name, r.invocation_id, r.status, r.failures, r.detected_at,
+        r.test_results_description, r.test_results_query, r.failed_row_count, r.result_rows,
+        r.test_params, r.table_name, r.column_name, d.execution_time, i.git_sha, i.full_refresh,
+        COALESCE(i.yaml_selector, i.selected) AS selection, i.command, {job_type_sql()} AS job_type
+    FROM {ELEMENTARY_SCHEMA}.elementary_test_results r
+    LEFT JOIN {ELEMENTARY_SCHEMA}.dbt_run_results d
+        ON d.unique_id = r.test_unique_id AND d.invocation_id = r.invocation_id
+    LEFT JOIN {ELEMENTARY_SCHEMA}.dbt_invocations i ON i.invocation_id = r.invocation_id
+    WHERE r.test_unique_id = ? AND r.detected_at >= DATEADD(day, -{days}, SYSDATE())
+    ORDER BY r.detected_at DESC
     """
     return run_query(query, (test_unique_id,))
 
@@ -93,105 +84,24 @@ def get_models_without_tests():
     return run_query(query)
 
 
-def get_flaky_tests(days: int = DEFAULT_LOOKBACK_DAYS, limit: int = 200):
-    """Get tests with high failure rates (flaky tests)."""
-    query = f"""
-    WITH test_stats AS (
-        SELECT
-            r.test_unique_id,
-            r.test_name,
-            r.table_name,
-            r.schema_name,
-            COUNT(*) as total_runs,
-            SUM(CASE WHEN r.status = 'pass' THEN 1 ELSE 0 END) as pass_count,
-            SUM(CASE WHEN r.status IN ('fail', 'error') THEN 1 ELSE 0 END) as fail_count
-        FROM {ELEMENTARY_SCHEMA}.elementary_test_results r
-        WHERE r.detected_at >= DATEADD(day, -{days}, SYSDATE())
-        GROUP BY r.test_unique_id, r.test_name, r.table_name, r.schema_name
-        HAVING total_runs >= 3
-    )
-    SELECT
-        s.test_unique_id,
-        s.test_name,
-        COALESCE(t.short_name, s.test_name) as short_name,
-        COALESCE(t.test_namespace, '') as test_namespace,
-        s.table_name,
-        s.schema_name,
-        s.total_runs,
-        s.pass_count,
-        s.fail_count,
-        ROUND(s.fail_count::FLOAT / s.total_runs, 3) as failure_rate
-    FROM test_stats s
-    JOIN {ELEMENTARY_SCHEMA}.dbt_tests t ON s.test_unique_id = t.unique_id
-    WHERE s.fail_count::FLOAT / s.total_runs >= {FLAKY_TEST_THRESHOLD}
-    ORDER BY failure_rate DESC, s.total_runs DESC
-    LIMIT {limit}
-    """
-    return run_query(query)
-
-
-def get_tests_for_model(unique_id: str, days: int = DEFAULT_LOOKBACK_DAYS):
-    """Tests defined on a model (dbt_tests.parent_model_unique_id) with their
-    latest status in the range; tests without runs in the range are included."""
-    query = f"""
-    WITH model_tests AS (
-        SELECT
-            unique_id as test_unique_id,
-            COALESCE(short_name, name) as test_name,
-            COALESCE(test_namespace, type) as test_namespace,
-            test_column_name,
-            severity
-        FROM {ELEMENTARY_SCHEMA}.dbt_tests
-        WHERE parent_model_unique_id = ?
-    ),
-    latest AS (
-        SELECT r.test_unique_id, r.status, r.detected_at
-        FROM {ELEMENTARY_SCHEMA}.elementary_test_results r
-        JOIN model_tests t ON r.test_unique_id = t.test_unique_id
-        WHERE r.detected_at >= DATEADD(day, -{days}, SYSDATE())
-        QUALIFY ROW_NUMBER() OVER (PARTITION BY r.test_unique_id ORDER BY r.detected_at DESC) = 1
-    )
-    SELECT
-        t.test_unique_id,
-        t.test_name,
-        t.test_namespace,
-        t.test_column_name,
-        t.severity,
-        l.status as latest_status,
-        l.detected_at as last_run
-    FROM model_tests t
-    LEFT JOIN latest l ON l.test_unique_id = t.test_unique_id
-    ORDER BY
-        CASE WHEN l.status IN ('fail', 'error') THEN 0 WHEN l.status = 'warn' THEN 1 ELSE 2 END,
-        t.test_name
-    """
-    return run_query(query, (unique_id,))
-
-
 def get_test_details(test_unique_id: str):
-    """Get metadata for a specific test, joining with dbt_tests for richer info."""
+    """Keep historical links working after a test is removed."""
     query = f"""
-    SELECT
-        r.test_unique_id,
-        r.test_name,
-        COALESCE(t.short_name, r.test_name) as short_name,
-        COALESCE(t.test_namespace, r.test_type) as test_namespace,
-        r.test_type,
-        r.table_name,
-        r.schema_name,
-        r.database_name,
-        r.column_name,
-        r.test_params,
-        t.test_column_name,
-        t.severity,
-        t.description,
-        t.parent_model_unique_id,
-        t.tags,
-        t.original_path
-    FROM {ELEMENTARY_SCHEMA}.elementary_test_results r
-    LEFT JOIN {ELEMENTARY_SCHEMA}.dbt_tests t ON r.test_unique_id = t.unique_id
-    WHERE r.test_unique_id = ?
-    ORDER BY r.detected_at DESC
-    LIMIT 1
+    WITH latest AS (
+        SELECT * FROM {ELEMENTARY_SCHEMA}.elementary_test_results
+        WHERE test_unique_id = ? ORDER BY detected_at DESC LIMIT 1
+    ), manifest AS (
+        SELECT * FROM {ELEMENTARY_SCHEMA}.dbt_tests WHERE unique_id = ?
+    )
+    SELECT COALESCE(t.unique_id, r.test_unique_id) AS test_unique_id,
+        COALESCE(t.name, r.test_name) AS test_name, t.short_name,
+        COALESCE(t.test_namespace, t.type, r.test_type) AS test_namespace,
+        COALESCE(m.name, r.table_name) AS table_name, COALESCE(m.schema_name, r.schema_name) AS schema_name,
+        COALESCE(t.test_column_name, r.column_name) AS test_column_name,
+        COALESCE(t.test_params, r.test_params) AS test_params, t.severity, t.description,
+        t.parent_model_unique_id, t.tags, t.original_path, m.database_name AS model_database,
+        m.schema_name AS model_schema, COALESCE(m.alias, m.name) AS model_relation
+    FROM manifest t FULL JOIN latest r ON t.unique_id = r.test_unique_id
+    LEFT JOIN ({TEST_PARENTS}) m ON t.parent_model_unique_id = m.unique_id
     """
-    return run_query(query, (test_unique_id,))
+    return run_query(query, (test_unique_id, test_unique_id))
