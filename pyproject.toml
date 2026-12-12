@@ -20,3 +20,6 @@ exclude-newer = "7 days"
 
 [tool.uv.exclude-newer-package]
 streamlit = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

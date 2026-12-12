@@ -1,11 +1,19 @@
 """Run detail view - models, tests and timeline of one invocation."""
 
+from itertools import pairwise
+
 import altair as alt
 import pandas as pd
 import streamlit as st
 
 from components import nav, ui
-from components.formatting import LOCAL_TZ, format_duration, format_timestamp, is_missing, status_label
+from components.formatting import (
+    LOCAL_TZ,
+    format_duration,
+    format_timestamp,
+    is_missing,
+    status_label,
+)
 from components.issue_cards import render_model_error_card, render_test_issue_card
 from config import RUN_SHARE_TOP_N
 from page_modules.jobs import job_caption
@@ -44,12 +52,16 @@ def render(invocation_id: str):
     if details.get("SELECTED"):
         st.code(details["SELECTED"], language=None)
 
-    tab_models, tab_tests, tab_timeline = st.tabs(["Models", "Tests", "Timeline"])
-    with tab_models:
+    if details.get("YAML_SELECTOR") in ("daily_reuse", "sdl_intraday_reuse"):
+        st.info("This build used a reduced selection. The GitHub job summary lists reused tables. "
+                "Only recorded dbt results count as skips here.")
+
+    section = ui.section(["Models", "Tests", "Timeline"], f"run_{invocation_id}")
+    if section == "Models":
         _render_models(invocation_id)
-    with tab_tests:
+    elif section == "Tests":
         _render_tests(invocation_id)
-    with tab_timeline:
+    else:
         _render_timeline(invocation_id, details)
 
 
@@ -294,7 +306,7 @@ def _render_chain(df, chain, start, end, recorded: bool, wall, x_max: float):
     rows["STEP"] = range(1, len(rows) + 1)
     rows["START_MIN"] = [start[u] / 60 for u in chain]
     rows["END_MIN"] = [end[u] / 60 for u in chain]
-    rows["WAITED"] = [float("nan")] + [start[u] - end[p] for p, u in zip(chain, chain[1:])]
+    rows["WAITED"] = [float("nan")] + [start[u] - end[p] for p, u in pairwise(chain)]
     chain_time = rows["EXECUTION_TIME"].sum()
     last_end = end[chain[-1]]
 

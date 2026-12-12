@@ -5,9 +5,9 @@ CURRENT_TIMESTAMP() is in the account timezone (Europe/London)."""
 
 import json
 
+from config import DEFAULT_LOOKBACK_DAYS, ELEMENTARY_SCHEMA
 from database import run_query, search_clause
-from config import ELEMENTARY_SCHEMA, DEFAULT_LOOKBACK_DAYS
-from services.jobs_service import BUILT_TYPES
+from services.jobs_service import BUILT_TYPES, job_type_sql
 
 
 def get_historical_test_failures(days: int = DEFAULT_LOOKBACK_DAYS, search: str = ""):
@@ -157,11 +157,24 @@ def get_latest_build_summary():
     surface skip count and ground failures with impact."""
     query = f"""
     WITH latest_invocation AS (
-        SELECT invocation_id, created_at, run_started_at, command, selected
-        FROM {ELEMENTARY_SCHEMA}.dbt_invocations
+        SELECT i.invocation_id, i.created_at, i.run_started_at, i.command,
+            COALESCE(i.yaml_selector, i.selected) AS selected, {job_type_sql()} AS job_type,
+            DATEDIFF(second, i.run_started_at::timestamp_ntz, i.run_completed_at::timestamp_ntz) AS duration_s,
+            i.full_refresh, i.target_name
+        FROM {ELEMENTARY_SCHEMA}.dbt_invocations i
         WHERE LOWER(command) LIKE '%build%'
         ORDER BY created_at DESC
         LIMIT 1
+    ),
+    baseline AS (
+        SELECT MEDIAN(DATEDIFF(second, b.run_started_at::timestamp_ntz, b.run_completed_at::timestamp_ntz)) AS typical_s
+        FROM {ELEMENTARY_SCHEMA}.dbt_invocations b JOIN latest_invocation l
+            ON b.command = l.command AND b.target_name = l.target_name
+            AND EQUAL_NULL(COALESCE(b.yaml_selector, b.selected), l.selected)
+            AND EQUAL_NULL(b.full_refresh, l.full_refresh) AND {job_type_sql('b')} = l.job_type
+        WHERE b.run_started_at::timestamp_ntz BETWEEN DATEADD(day, -30, l.run_started_at::timestamp_ntz)
+            AND DATEADD(second, -1, l.run_started_at::timestamp_ntz)
+        HAVING COUNT(b.run_completed_at) >= 3
     ),
     model_agg AS (
         SELECT
@@ -185,7 +198,7 @@ def get_latest_build_summary():
         i.created_at,
         i.run_started_at,
         i.command,
-        i.selected,
+        i.selected, i.job_type, i.duration_s, (SELECT typical_s FROM baseline) AS typical_s,
         m.success_count,
         m.failed_count,
         m.skipped_count,

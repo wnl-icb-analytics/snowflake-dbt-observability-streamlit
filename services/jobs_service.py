@@ -4,9 +4,7 @@ runs) against config.JOB_SCHEDULES. Also the per-invocation status counts
 that decide a run's outcome, shared with the Runs and Home queries.
 
 Elementary's job_name/job_id are empty, so the job comes from the trigger
-(cause_category) and the dbt selection. All times are naive UTC
-(run_started_at), as are the cron schedules; the Jobs page converts them to
-Europe/London for display.
+(cause_category) and the dbt selection. Run times are UTC. Snowflake schedules use UK time.
 """
 
 from datetime import timedelta
@@ -39,7 +37,7 @@ JOB_LABELS = {
 TRIGGER_LABELS = {
     "schedule": "Schedule",
     "push": "Push to main",
-    "manual": "Manual",
+    "manual": "Workflow dispatch",
     "local": "Local",
     "snowflake-task": "Snowflake task",
 }
@@ -71,20 +69,18 @@ def trigger_label(trigger) -> str:
 # --- classification (SQL) ------------------------------------------------------
 
 def job_type_sql(alias: str = "i") -> str:
-    """SQL CASE giving the job of a dbt_invocations row. Rules, in order:
-    push -> deploy; no cause (and not a Snowflake task) -> local; snapshot
-    command -> snapshots; selection containing tag:daily -> daily, sdl_wnl ->
-    sdl-intraday, staging with full refresh -> monthly-full-refresh, staging
-    -> weekly; other workflow_dispatch -> manual; else other."""
+    """Check staging first because weekly and monthly selectors include tag:daily."""
     a = alias
     return f"""CASE
         WHEN {a}.cause_category = 'push' THEN 'deploy'
         WHEN {a}.cause_category IS NULL AND COALESCE({a}.target_name, '') <> '{SNOWFLAKE_TASK_TARGET}' THEN 'local'
         WHEN {a}.command = 'snapshot' THEN 'snapshots'
+        WHEN {a}.yaml_selector = 'daily_reuse' THEN 'daily'
+        WHEN {a}.yaml_selector = 'sdl_intraday_reuse' THEN 'sdl-intraday'
+        WHEN {a}.selected LIKE '%staging+%' AND {a}.full_refresh THEN 'monthly-full-refresh'
+        WHEN {a}.selected LIKE '%staging+%' THEN 'weekly'
         WHEN CONTAINS({a}.selected, 'tag:daily') THEN 'daily'
         WHEN CONTAINS({a}.selected, 'sdl_wnl') THEN 'sdl-intraday'
-        WHEN CONTAINS({a}.selected, 'staging') AND {a}.full_refresh THEN 'monthly-full-refresh'
-        WHEN CONTAINS({a}.selected, 'staging') THEN 'weekly'
         WHEN {a}.cause_category = 'workflow_dispatch' THEN 'manual'
         ELSE 'other'
     END"""
@@ -198,7 +194,7 @@ def get_job_invocations(days: int):
             NULLIF(i.job_run_url, '') AS job_run_url,
             NULLIF(i.git_sha, '') AS git_sha,
             i.command,
-            LEFT(i.selected, 300) AS selected,
+            LEFT(COALESCE(i.yaml_selector, i.selected), 300) AS selected,
             {job_columns_sql()},
             TRY_TO_TIMESTAMP_NTZ(i.run_started_at) AS started_at,
             TRY_TO_TIMESTAMP_NTZ(i.run_completed_at) AS completed_at
@@ -255,26 +251,29 @@ def expected_slots(job: str, start, end) -> list[pd.Timestamp]:
     skip_days = sched.get("skip_days", ())
     start, end = pd.Timestamp(start), pd.Timestamp(end)
     slots = []
-    day = start.normalize()
-    while day <= end:
+    day = to_local(start).tz_localize(None).normalize()
+    while day <= to_local(end).tz_localize(None):
         if (
             (weekdays is None or day.weekday() in weekdays)
             and (month_days is None or day.day in month_days)
             and day.day not in skip_days
         ):
-            slots.extend(t for t in (day + timedelta(hours=h) for h in sched["hours"]) if start <= t <= end)
+            for hour in sched["hours"]:
+                slot = (day + timedelta(hours=hour)).tz_localize("Europe/London").tz_convert("UTC").tz_localize(None)
+                if start <= slot <= end:
+                    slots.append(slot)
         day += timedelta(days=1)
     return slots
 
 
 def match_slots(starts: pd.Series, slots: list) -> pd.Series:
-    """Slot filled by each run: in start order, each run fills the earliest
+    """Slot filled by each run: in start order, each run fills the latest
     empty slot at most JOB_SLOT_WINDOW_HOURS before it. NaT = no slot."""
     window = timedelta(hours=JOB_SLOT_WINDOW_HOURS)
     open_slots = sorted(slots)
     filled = pd.Series(pd.NaT, index=starts.index, dtype="datetime64[ns]")
     for idx, start in starts.sort_values().items():
-        for slot in open_slots:
+        for slot in reversed(open_slots):
             if slot <= start <= slot + window:
                 filled[idx] = slot
                 open_slots.remove(slot)
@@ -292,10 +291,10 @@ def job_report(days: int, now=None):
     """(runs, summary, missing) for the Jobs page.
 
     runs: job runs started in the range. Runs that filled a slot have SLOT and
-    FILLED_BY ('Schedule' or 'Manual run'); DELAY_H is set for scheduled ones.
+    FILLED_BY ('Schedule' or 'Workflow dispatch'); DELAY_H is set for matched runs.
     summary: one row per job (every scheduled job, plus others with runs).
     missing: slots in the range with no run after JOB_GRACE_HOURS.
-    Scheduled runs fill slots first; then manual runs of the job fill slots
+    Legacy schedule triggers fill slots first. Workflow dispatches fill slots
     still empty in the same window (a re-run of a missed build)."""
     now = utc_now() if now is None else pd.Timestamp(now)
     range_start = now - timedelta(days=days)
@@ -308,7 +307,7 @@ def job_report(days: int, now=None):
     fetch_start = range_start - timedelta(days=1)
     for job in JOB_SCHEDULES:
         empty = expected_slots(job, fetch_start, now)
-        for trigger, filled_by in (("schedule", "Schedule"), ("manual", "Manual run")):
+        for trigger, filled_by in (("schedule", "Schedule"), ("manual", "Workflow dispatch")):
             candidates = runs[(runs["JOB_TYPE"] == job) & (runs["TRIGGER_TYPE"] == trigger)]
             filled = match_slots(candidates["STARTED_AT"], empty).dropna()
             runs.loc[filled.index, "SLOT"] = filled
@@ -319,8 +318,8 @@ def job_report(days: int, now=None):
         waiting = [s for s in empty if s + grace > now]
         if waiting:
             due[job] = waiting[0]
-    # Start delay measures the scheduler, so only scheduled runs have one.
-    scheduled_fill = runs["FILLED_BY"] == "Schedule"
+    # Dispatches can be scheduled or manual. Report the observed delay.
+    scheduled_fill = runs["SLOT"].notna()
     runs["DELAY_H"] = (runs["STARTED_AT"] - runs["SLOT"]).where(scheduled_fill).dt.total_seconds() / 3600
     runs = runs[runs["STARTED_AT"] >= range_start].reset_index(drop=True)
 
@@ -344,7 +343,7 @@ def _summary_row(job, job_runs, missing, due_slot, now) -> dict:
     row = {
         "JOB_TYPE": job,
         "JOB_LABEL": job_label(job),
-        "SCHEDULE": f"{sched['label']} UTC" if sched else ("On push to main" if job == "deploy" else ""),
+        "SCHEDULE": sched["label"] if sched else ("On push to main" if job == "deploy" else ""),
         "RUNS": len(job_runs),
         "SUCCESS_RATE": None,
         "LAST_STARTED": pd.NaT,

@@ -1,28 +1,33 @@
 """Model run queries."""
 
+from config import DEFAULT_LOOKBACK_DAYS, ELEMENTARY_SCHEMA, SLOW_MODEL_MIN_SECONDS
 from database import run_query
-from config import ELEMENTARY_SCHEMA, DEFAULT_LOOKBACK_DAYS, SLOW_MODEL_MIN_SECONDS
+from services.jobs_service import job_type_sql
 
 
 def get_models_summary(days: int = DEFAULT_LOOKBACK_DAYS):
     """All models in dbt_models with latest status, avg execution time and a
     slow flag (top 10% by avg time and at least SLOW_MODEL_MIN_SECONDS)."""
     query = f"""
-    WITH run_stats AS (
-        SELECT
-            unique_id,
-            status,
-            execution_time,
-            generated_at,
-            ROW_NUMBER() OVER (PARTITION BY unique_id ORDER BY generated_at DESC) as rn,
-            AVG(execution_time) OVER (PARTITION BY unique_id) as avg_execution_time,
-            COUNT(*) OVER (PARTITION BY unique_id) as run_count
-        FROM {ELEMENTARY_SCHEMA}.dbt_run_results
-        WHERE generated_at >= DATEADD(day, -{days}, SYSDATE())
-        AND resource_type = 'model'
-    ),
-    latest_runs AS (
-        SELECT * FROM run_stats WHERE rn = 1
+    WITH runs AS (
+        SELECT r.unique_id, r.status, r.generated_at,
+            IFF(r.status IN ('success', 'warn'), r.execution_time, NULL) AS duration,
+            {job_type_sql()} AS job
+        FROM {ELEMENTARY_SCHEMA}.dbt_run_results r
+        LEFT JOIN {ELEMENTARY_SCHEMA}.dbt_invocations i ON r.invocation_id = i.invocation_id
+        WHERE r.generated_at >= DATEADD(day, -{days}, SYSDATE()) AND r.resource_type = 'model'
+    ), latest_runs AS (
+        SELECT unique_id, MAX_BY(status, generated_at) AS status, MAX(generated_at) AS generated_at,
+            COUNT(*) AS run_count, AVG(duration) AS avg_execution_time, MEDIAN(duration) AS median_time,
+            PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration) AS p95_time,
+            ARRAY_AGG(DISTINCT job) AS jobs,
+            ARRAY_AGG(ROUND(duration, 2)) WITHIN GROUP (ORDER BY generated_at) AS trend
+        FROM runs GROUP BY unique_id
+    ), counts AS (
+        SELECT LOWER(model_name) AS model_key, MAX_BY(row_count, recorded_at) AS row_count
+        FROM {ELEMENTARY_SCHEMA}.row_count_log
+        WHERE run_started_at >= DATEADD(day, -{days}, SYSDATE())
+        GROUP BY 1
     ),
     percentiles AS (
         SELECT COALESCE(PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY avg_execution_time), 999999) as p90
@@ -33,7 +38,9 @@ def get_models_summary(days: int = DEFAULT_LOOKBACK_DAYS):
         m.name,
         m.schema_name,
         m.database_name,
-        m.materialization,
+        m.materialization, m.tags, COALESCE(TRY_PARSE_JSON(m.meta):owner:name::varchar,
+            TRY_PARSE_JSON(m.meta):owner::varchar, m.owner) AS owner,
+        r.jobs, r.median_time, r.p95_time, r.trend, c.row_count,
         COALESCE(m.original_path, m.path) as model_path,
         COALESCE(r.status, 'no_runs') as latest_status,
         r.generated_at as last_run,
@@ -42,6 +49,7 @@ def get_models_summary(days: int = DEFAULT_LOOKBACK_DAYS):
         CASE WHEN r.avg_execution_time > p.p90 AND r.avg_execution_time >= {SLOW_MODEL_MIN_SECONDS} THEN TRUE ELSE FALSE END as is_slow
     FROM {ELEMENTARY_SCHEMA}.dbt_models m
     LEFT JOIN latest_runs r ON m.unique_id = r.unique_id
+    LEFT JOIN counts c ON c.model_key = LOWER(m.name)
     CROSS JOIN percentiles p
     ORDER BY
         CASE WHEN r.status IN ('fail', 'error') THEN 0 ELSE 1 END,
@@ -76,8 +84,10 @@ def get_model_run_history(unique_id: str, days: int = DEFAULT_LOOKBACK_DAYS):
           ON rc.invocation_id = r.invocation_id AND LOWER(rc.model_name) = r.model_name
         QUALIFY ROW_NUMBER() OVER (PARTITION BY rc.invocation_id ORDER BY rc.recorded_at DESC) = 1
     )
-    SELECT r.*, rc.row_count
+    SELECT r.*, rc.row_count, {job_type_sql()} AS job_type, i.git_sha, i.full_refresh,
+        COALESCE(i.yaml_selector, i.selected) AS selection, i.command
     FROM runs r
+    LEFT JOIN {ELEMENTARY_SCHEMA}.dbt_invocations i ON i.invocation_id = r.invocation_id
     LEFT JOIN row_counts rc ON rc.invocation_id = r.invocation_id
     ORDER BY r.generated_at DESC
     """

@@ -1,8 +1,13 @@
 """Metrics queries for dashboard KPIs."""
 
+from config import ELEMENTARY_SCHEMA
 from database import run_query
-from config import ELEMENTARY_SCHEMA, DEFAULT_LOOKBACK_DAYS
-from services.jobs_service import hide_compile_show_sql, job_columns_sql, run_counts_columns_sql, run_counts_sql
+from services.jobs_service import (
+    hide_compile_show_sql,
+    job_columns_sql,
+    run_counts_columns_sql,
+    run_counts_sql,
+)
 
 
 def get_last_run_time():
@@ -28,7 +33,7 @@ def get_recent_runs(limit: int = 10, include_compile_show: bool = False):
         i.command,
         i.target_name,
         i.dbt_user,
-        i.selected,
+        COALESCE(i.yaml_selector, i.selected) AS selected,
         {job_columns_sql()},
         TRY_PARSE_JSON(i.target_adapter_specific_fields):warehouse::VARCHAR as warehouse,
         TIMESTAMPDIFF('second', TRY_TO_TIMESTAMP(i.run_started_at), TRY_TO_TIMESTAMP(i.run_completed_at)) as duration_seconds,
@@ -49,19 +54,5 @@ def get_project_totals():
     SELECT
         (SELECT COUNT(*) FROM {ELEMENTARY_SCHEMA}.dbt_models) as total_models,
         (SELECT COUNT(*) FROM {ELEMENTARY_SCHEMA}.dbt_tests) as total_tests
-    """
-    return run_query(query)
-
-
-def get_total_execution_time(days: int = DEFAULT_LOOKBACK_DAYS):
-    """Get total runtime from invocation durations (not query execution sum)."""
-    query = f"""
-    SELECT SUM(
-        TIMESTAMPDIFF('second', TRY_TO_TIMESTAMP(run_started_at), TRY_TO_TIMESTAMP(run_completed_at))
-    ) as total_time
-    FROM {ELEMENTARY_SCHEMA}.dbt_invocations
-    WHERE created_at >= DATEADD(day, -{days}, CURRENT_TIMESTAMP())
-    AND run_started_at IS NOT NULL
-    AND run_completed_at IS NOT NULL
     """
     return run_query(query)

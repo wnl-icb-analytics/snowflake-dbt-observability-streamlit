@@ -5,9 +5,21 @@ import json
 import pandas as pd
 import streamlit as st
 
-from components import nav, ui
-from components.charts import execution_time_chart, row_count_change_chart, row_count_trend_chart
-from components.formatting import format_row_count, format_timestamp, json_list, status_label, to_datetime
+from components import detail, nav, ui
+from components.charts import (
+    execution_time_chart,
+    row_count_change_chart,
+    row_count_trend_chart,
+)
+from components.explorer import source_link
+from components.formatting import (
+    format_row_count,
+    format_timestamp,
+    json_list,
+    status_label,
+    to_datetime,
+)
+from page_modules.tests import tests_table
 from services.models_service import (
     get_model_compiled_code,
     get_model_details,
@@ -15,8 +27,10 @@ from services.models_service import (
     get_model_latest_row_count,
     get_model_row_count_history,
     get_model_run_history,
+    get_models_summary,
 )
-from services.tests_service import get_tests_for_model
+from services.sources_service import get_lineage_edges
+from services.tests_service import get_tests_summary
 
 
 def _row_count_metric(details, latest_row_count_df):
@@ -73,104 +87,85 @@ def render(unique_id: str):
     ]
     st.caption(" · ".join(p for p in meta if p))
     path = details.get("ORIGINAL_PATH") or details.get("PATH")
-    if path:
-        st.code(path, language=None)
+    source_link(path)
     if details.get("DESCRIPTION"):
         st.markdown(details["DESCRIPTION"])
 
-    history_df = get_model_run_history(unique_id, days)
-    latest_row_count_df = get_model_latest_row_count(details["NAME"])
-
-    if history_df.empty:
+    history = get_model_run_history(unique_id, days).rename(columns={"GENERATED_AT": "AT"})
+    counts = get_model_latest_row_count(details["NAME"])
+    if history.empty:
         ui.empty_state(f"No runs in the last {days} days")
     else:
-        latest = history_df.iloc[0]
-        total_runs = len(history_df)
-        success_runs = int((history_df["STATUS"] == "success").sum())
-        avg_time = history_df["EXECUTION_TIME"].mean()
+        latest = history.iloc[0]
+        runs = detail.executions(history)
+        built = runs[runs["STATUS"].isin(["success", "warn"])]
+        rate = f"{len(built) / len(runs):.1%}" if len(runs) else "N/A"
         ui.metric_row([
-            ("Last status", status_label(latest["STATUS"], dot=False)),
-            ("Avg time", f"{avg_time:.1f}s" if pd.notna(avg_time) else "N/A"),
-            (f"Runs ({days}d)", total_runs),
-            ("Success rate", f"{success_runs / total_runs * 100:.0f}%"),
-            _row_count_metric(details, latest_row_count_df),
+            ("Latest", status_label(latest["STATUS"], dot=False)), ("Executions", len(runs)),
+            ("Built", rate), ("Median", detail.duration(built["EXECUTION_TIME"])),
+            ("P95", detail.duration(built["EXECUTION_TIME"], .95)), _row_count_metric(details, counts),
         ])
 
-        if latest["STATUS"] in ("fail", "error") and latest.get("MESSAGE"):
-            st.error(f"Latest run failed ({format_timestamp(latest['GENERATED_AT'])})")
-            st.code(str(latest["MESSAGE"]), language="text")
-
-        st.subheader("Run history")
-        runs = to_datetime(history_df.copy(), "GENERATED_AT")
-        runs["STATUS_LABEL"] = runs["STATUS"].map(status_label)
-        selected = ui.table(
-            runs,
-            key="model_runs_table",
-            noun="runs",
-            columns={
-                "STATUS_LABEL": "Status",
-                "GENERATED_AT": ui.datetime_column("Run at"),
-                "EXECUTION_TIME": ui.seconds_column("Duration"),
-                "ROW_COUNT": st.column_config.NumberColumn("Rows", format="localized"),
-                "MESSAGE": st.column_config.TextColumn("Message", width="large"),
-            },
-        )
-        if selected is not None:
-            nav.open_run(selected["INVOCATION_ID"])
-
+    section = ui.section(["Overview", "Performance", "Data", "Tests", "Lineage", "Runs", "SQL"], unique_id)
+    if section == "Tests":
+        tests_table(get_tests_summary(days, unique_id), "model_tests")
+    elif section == "Lineage":
+        _lineage(unique_id, days)
+    elif section == "Data":
+        if counts.empty:
+            ui.empty_state("No row counts logged for this model")
+        else:
+            _data(details["NAME"], days)
+    elif section == "SQL":
+        compiled = get_model_compiled_code(unique_id)
+        if not compiled.empty and compiled.iloc[0]["COMPILED_CODE"]:
+            st.code(compiled.iloc[0]["COMPILED_CODE"], language="sql")
+        else:
+            ui.empty_state("No compiled SQL captured")
+        st.json({key: details.get(key) for key in ("MATERIALIZATION", "ALIAS", "TAGS", "OWNER", "META")})
+    elif section == "Performance":
+        detail.performance(unique_id, history)
+    elif not history.empty and section == "Runs":
+        detail.history_table(history, "model_history")
+    elif not history.empty:
+        if not runs.empty and runs.iloc[0]["STATUS"] in ("fail", "error"):
+            st.error(f"Last execution failed ({format_timestamp(runs.iloc[0]['AT'])})")
+            st.code(str(runs.iloc[0]["MESSAGE"]), language="text")
         trend_df = get_model_execution_trend(unique_id, days)
         if len(trend_df) > 1:
             st.subheader("Execution time")
             st.altair_chart(execution_time_chart(trend_df, height=240))
 
-    if not latest_row_count_df.empty:
-        row_count_df = to_datetime(get_model_row_count_history(details["NAME"], days).copy(), "RUN_STARTED_AT")
-        st.subheader("Row count")
-        if len(row_count_df) > 1:
-            chart_col1, chart_col2 = st.columns(2)
-            with chart_col1:
-                st.caption("Total rows")
-                st.altair_chart(row_count_trend_chart(row_count_df, height=200))
-            with chart_col2:
-                st.caption("Daily change")
-                st.altair_chart(row_count_change_chart(row_count_df, height=200))
-        else:
-            ui.empty_state("Not enough row count history to chart (needs at least 2 data points)")
+        st.subheader("Recent runs")
+        detail.history_table(history.head(5), "model_recent")
 
-    _render_tests(unique_id, days)
 
-    compiled = get_model_compiled_code(unique_id)
-    if not compiled.empty and compiled.iloc[0]["COMPILED_CODE"]:
-        with st.expander("Compiled SQL (latest run)"):
-            st.code(compiled.iloc[0]["COMPILED_CODE"], language="sql")
+def _data(name, days):
+    df = to_datetime(get_model_row_count_history(name, days).copy(), "RUN_STARTED_AT")
+    if len(df) < 2:
+        ui.empty_state("At least two row counts are needed to chart changes")
+        return
+    left, right = st.columns(2)
+    left.altair_chart(row_count_trend_chart(df, height=220))
+    right.altair_chart(row_count_change_chart(df, height=220))
 
-    # Imported here so this section stays self-contained.
+
+def _lineage(unique_id, days):
     from page_modules.sources import render_upstream_sources
 
+    edges = get_lineage_edges()
+    models = get_models_summary(days)
+    for label, ids in [
+        ("Direct upstream models", edges.loc[edges["CHILD_ID"] == unique_id, "PARENT_ID"]),
+        ("Direct downstream models", edges.loc[edges["PARENT_ID"] == unique_id, "CHILD_ID"]),
+    ]:
+        df = models[models["UNIQUE_ID"].isin(ids)].copy()
+        st.subheader(f"{label} ({len(df)})")
+        if df.empty:
+            continue
+        df["STATUS"] = df["LATEST_STATUS"].map(status_label)
+        selected = ui.table(df, key=label, columns={"NAME": "Model", "STATUS": "Latest status",
+                            "SCHEMA_NAME": "Schema", "MEDIAN_TIME": ui.seconds_column("Median")})
+        if selected is not None:
+            nav.open_model(selected["UNIQUE_ID"])
     render_upstream_sources(unique_id)
-
-
-def _render_tests(unique_id: str, days: int):
-    st.subheader("Tests")
-    tests_df = get_tests_for_model(unique_id, days)
-    if tests_df.empty:
-        ui.empty_state("No tests defined on this model")
-        return
-
-    tests_df = to_datetime(tests_df.copy(), "LAST_RUN")
-    tests_df["STATUS_LABEL"] = tests_df["LATEST_STATUS"].map(status_label)
-    selected = ui.table(
-        tests_df,
-        key="model_tests_table",
-        noun="tests",
-        columns={
-            "STATUS_LABEL": "Latest status",
-            "TEST_NAME": st.column_config.TextColumn("Test", width="large"),
-            "TEST_NAMESPACE": "Type",
-            "TEST_COLUMN_NAME": "Column",
-            "SEVERITY": "Severity",
-            "LAST_RUN": ui.datetime_column("Last run"),
-        },
-    )
-    if selected is not None:
-        nav.open_test(selected["TEST_UNIQUE_ID"])

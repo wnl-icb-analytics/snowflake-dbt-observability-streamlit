@@ -2,6 +2,7 @@
 
 import streamlit as st
 from snowflake.snowpark.context import get_active_session
+from snowflake.snowpark.exceptions import SnowparkSQLException
 
 from config import CACHE_TTL
 
@@ -21,6 +22,16 @@ def run_query(query: str, params: tuple = ()):
     """
     session = get_session()
     return session.sql(query, params=list(params) if params else None).to_pandas()
+
+
+def optional_query(query: str, params: tuple = ()):
+    """Return None only for missing objects or insufficient privileges."""
+    try:
+        return run_query(query, params)
+    except SnowparkSQLException as exc:
+        if str(exc.sql_error_code).lstrip("0") in ("2003", "3001"):
+            return None
+        raise
 
 
 def search_clause(columns, search: str):

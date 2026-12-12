@@ -6,7 +6,12 @@ import streamlit as st
 
 from components import nav, ui
 from components.charts import top_models_bar_chart
-from components.formatting import format_duration, format_timestamp, is_missing, to_datetime
+from components.formatting import (
+    format_duration,
+    format_timestamp,
+    is_missing,
+    to_datetime,
+)
 from config import (
     SLOWDOWN_BASELINE_DAYS,
     SLOWDOWN_MIN_EXTRA_SECONDS,
@@ -14,7 +19,11 @@ from config import (
     SLOWDOWN_RATIO,
     SLOWDOWN_RUN_MIN_FLAGGED,
 )
-from services.performance_service import get_model_runtimes, get_runtime_summary, get_slowdowns
+from services.performance_service import (
+    get_model_runtimes,
+    get_runtime_summary,
+    get_slowdowns,
+)
 
 
 def render():

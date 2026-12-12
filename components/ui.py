@@ -70,7 +70,7 @@ def display_frame(df: pd.DataFrame, columns: dict):
         col: (st.column_config.TextColumn(cfg) if isinstance(cfg, str) else cfg)
         for col, cfg in columns.items()
     }
-    shown = df.reset_index(drop=True)
+    shown = df[list(columns)].reset_index(drop=True)
     for col in columns:
         values = shown[col]
         if values.dtype == object and values.dropna().map(lambda v: isinstance(v, str)).all():
@@ -84,3 +84,10 @@ def datetime_column(label: str, **kwargs):
 
 def seconds_column(label: str, **kwargs):
     return st.column_config.NumberColumn(label, format="%.1f s", **kwargs)
+
+
+def section(options, key):
+    """Run only the selected section's queries."""
+    return st.segmented_control(
+        "Section", options, default=options[0], key="section_" + key, label_visibility="collapsed"
+    ) or options[0]

@@ -21,8 +21,13 @@ from components.formatting import (
     to_datetime,
     truncate,
 )
-from components.issue_cards import render_model_error_card, render_test_issue_card, where_it_broke
+from components.issue_cards import (
+    render_model_error_card,
+    render_test_issue_card,
+    where_it_broke,
+)
 from config import (
+    JOB_SCHEDULES,
     ROW_DROP_PCT,
     STALE_GAP_MULTIPLIER,
     STALE_LOOKBACK_DAYS,
@@ -43,12 +48,11 @@ from services.health_service import (
     get_stale_outputs,
     get_test_issues,
 )
-from services.jobs_service import job_label
+from services.jobs_service import job_label, job_report
 from services.metrics_service import (
     get_last_run_time,
     get_project_totals,
     get_recent_runs,
-    get_total_execution_time,
 )
 
 FAILING = ("fail", "error")
@@ -89,7 +93,7 @@ def _render_banner(failing_nodes, failing_tests, warnings, stale, drops):
                            _plural(len(failing_tests), "test") if len(failing_tests) else "") if p]
     amber = [p for p in (
         _plural(warnings, "warning") if warnings else "",
-        _plural(stale, "stale output") if stale else "",
+        _plural(stale, "overdue build") if stale else "",
         _plural(drops, "row-count drop") if drops else "",
     ) if p]
     if failing:
@@ -110,13 +114,11 @@ def _render_failing(failing_nodes: pd.DataFrame, failing_tests: pd.DataFrame, da
         "across all runs. A later skip does not clear a failure. "
         "Broke = the first failing run of the current streak."
     )
-    if failing_nodes.empty and failing_tests.empty:
-        ui.empty_state("Nothing failing", ok=True)
-        return
 
     if not failing_nodes.empty:
         impact = _downstream_counts(failing_nodes["UNIQUE_ID"])
-        for _, row in failing_nodes.iterrows():
+        ordered = failing_nodes.sort_values("UNIQUE_ID", key=lambda ids: ids.map(impact).fillna(0), ascending=False)
+        for _, row in ordered.iterrows():
             uid = str(row["UNIQUE_ID"])
             meta = " · ".join(p for p in [
                 row["RESOURCE_TYPE"],
@@ -197,9 +199,6 @@ def _render_warnings(warn_nodes: pd.DataFrame, warn_tests: pd.DataFrame):
         "is warn so the build carried on. Models appear here when they built with warnings. "
         "Since = first warn after the last pass."
     )
-    if total == 0:
-        ui.empty_state("No warnings", ok=True)
-        return
     df = _issue_table(warn_nodes, warn_tests)
     _open_selected(ui.table(
         df,
@@ -217,17 +216,14 @@ def _render_warnings(warn_nodes: pd.DataFrame, warn_tests: pd.DataFrame):
 
 
 def _render_stale(stale: pd.DataFrame):
-    st.subheader(f"Stale outputs ({len(stale):,})")
+    st.subheader(f"Overdue builds ({len(stale):,})")
     st.caption(
         f"Tables, incremental models and snapshots whose last successful build is older than "
         f"{STALE_GAP_MULTIPLIER}x their typical gap between scheduled builds, and at least "
         f"{STALE_MIN_AGE_HOURS}h old. Typical gap = median gap between days with a scheduled build in the "
         f"{STALE_LOOKBACK_DAYS} days before the last success; needs {STALE_MIN_BUILDS} such days. "
-        "Views and seeds are not checked."
+        "Views and seeds are excluded. A reused table can be current without a new build. Check the job summary."
     )
-    if stale.empty:
-        ui.empty_state("No stale outputs", ok=True)
-        return
     df = to_datetime(stale.copy(), "LAST_SUCCESS_AT")
     impact = _downstream_counts(df["UNIQUE_ID"])
     df["DOWNSTREAM"] = df["UNIQUE_ID"].map(lambda u: impact.get(u, 0))
@@ -236,7 +232,7 @@ def _render_stale(stale: pd.DataFrame):
     selected = ui.table(
         df,
         key="home_stale_table",
-        noun="stale outputs",
+        noun="overdue builds",
         columns={
             "NAME": st.column_config.TextColumn("Name", width="large"),
             "MATERIALIZATION": "Type",
@@ -256,9 +252,6 @@ def _render_drops(drops: pd.DataFrame):
         f"Models whose latest logged run has 0 rows after a non-zero run, or more than {ROW_DROP_PCT}% "
         "fewer rows than the previous run. Row counts come from ROW_COUNT_LOG (table models)."
     )
-    if drops.empty:
-        ui.empty_state("No row-count drops", ok=True)
-        return
     df = to_datetime(drops.copy(), "RUN_STARTED_AT")
     df["JOB"] = df["JOB_TYPE"].map(job_label)
     selected = ui.table(
@@ -279,7 +272,6 @@ def _render_drops(drops: pd.DataFrame):
 
 
 def _render_skipped(skipped_nodes: pd.DataFrame, skipped_tests: pd.DataFrame):
-    total = len(skipped_nodes) + len(skipped_tests)
     label = f"Skipped ({_plural(len(skipped_tests), 'test')}, {_plural(len(skipped_nodes), 'model')})"
     with st.expander(label, expanded=False):
         st.caption(
@@ -287,9 +279,6 @@ def _render_skipped(skipped_nodes: pd.DataFrame, skipped_tests: pd.DataFrame):
             "result passed. These have not checked or built anything since. Failures followed by a "
             "skip are listed under Failing."
         )
-        if total == 0:
-            ui.empty_state("Nothing skipped", ok=True)
-            return
         df = _issue_table(skipped_nodes, skipped_tests)
         _open_selected(ui.table(
             df,
@@ -322,21 +311,26 @@ def _render_latest_build():
         invocation_id = s["INVOCATION_ID"]
         test_failed = int(s.get("TEST_FAILED_COUNT") or 0)
         test_warned = int(s.get("TEST_WARNED_COUNT") or 0)
+        duration = format_duration(s["DURATION_S"]) or "Duration unavailable"
+        if pd.notna(s["TYPICAL_S"]) and s["TYPICAL_S"] > 0 and pd.notna(s["DURATION_S"]):
+            duration += f" ({s['DURATION_S'] / s['TYPICAL_S'] - 1:+.0%} vs 30-day median)"
+        st.markdown(f"**{job_label(s['JOB_TYPE'])}** · {duration}")
         parts = [
             f"Started {format_when(s['RUN_STARTED_AT'])}",
-            f"models, seeds and snapshots: {int(s['SUCCESS_COUNT'] or 0)} ok, "
-            f"{int(s['FAILED_COUNT'] or 0)} failed, {skipped_count} skipped",
+            (f"models, seeds and snapshots: {int(s['SUCCESS_COUNT'] or 0)} ok, "
+             f"{int(s['FAILED_COUNT'] or 0)} failed, {skipped_count} skipped"),
         ]
         if test_failed or test_warned:
             parts.append(f"tests: {test_failed} failed, {test_warned} warned")
         st.caption(" · ".join(parts))
         sel = s.get("SELECTED")
         if sel is not None and str(sel).strip() and str(sel).lower() != "none":
-            st.caption(f"Partial run, selection: `{truncate(str(sel), 80)}`. Project-wide health is above.")
+            st.caption(f"Selection: `{truncate(str(sel), 80)}`. Project-wide health is above.")
         if st.button("Open this run", key="latest_build_open", icon=":material/open_in_new:"):
             nav.open_run(invocation_id)
     else:
-        st.caption("The most recent dbt build invocation.")
+        ui.empty_state("No build recorded")
+        return
 
     if latest_df.empty:
         ui.empty_state("Latest build completed without failures or warnings", ok=True)
@@ -390,9 +384,11 @@ def render():
     totals = get_project_totals()
     total_models = int(totals.iloc[0]["TOTAL_MODELS"] or 0) if not totals.empty else 0
     total_tests = int(totals.iloc[0]["TOTAL_TESTS"] or 0) if not totals.empty else 0
+    last_run = get_last_run_time()
+    last_at = last_run.iloc[0]["LAST_RUN_TIME"] if not last_run.empty else None
     ui.page_header(
         "Project health",
-        f"{total_models:,} models and {total_tests:,} tests in the project · runtime and failure counts over the last {days} days",
+        f"{total_models:,} models · {total_tests:,} tests · Latest result {format_when(last_at)}",
     )
 
     nodes = get_node_issues(days)
@@ -410,25 +406,38 @@ def render():
 
     _render_banner(failing_nodes, failing_tests, warnings, len(stale), len(drops))
 
-    exec_time_df = get_total_execution_time(days=days)
-    total_exec_time = exec_time_df.iloc[0]["TOTAL_TIME"] if not exec_time_df.empty else 0
-    last_run = get_last_run_time()
-    last_run_time = last_run.iloc[0]["LAST_RUN_TIME"] if not last_run.empty else None
 
     ui.metric_row([
         ("Failing models", len(failing_nodes), {"help": "Models, seeds and snapshots whose latest non-skipped result is an error"}),
         ("Failing tests", len(failing_tests), {"help": "Tests whose latest non-skipped result is fail or error"}),
         ("Warnings", warnings, {"help": "Tests (and models) whose latest non-skipped result is warn"}),
         ("Skipped", len(skipped_nodes) + len(skipped_tests), {"help": "Latest result skipped; the last real result passed"}),
-        (f"Runtime ({days}d)", format_duration(total_exec_time) or "N/A"),
-        ("Last run", format_relative_time(last_run_time), {"help": f"Latest result: {format_timestamp(last_run_time)}"}),
+        ("Overdue builds", len(stale)),
+        ("Row-count drops", len(drops)),
     ])
 
-    # What is wrong now, most urgent first; then the latest build and history.
-    _render_failing(failing_nodes, failing_tests, days)
-    _render_warnings(warn_nodes, warn_tests)
-    _render_stale(stale)
-    _render_drops(drops)
-    _render_skipped(skipped_nodes, skipped_tests)
-    _render_latest_build()
-    _render_recent_runs()
+    if len(failing_nodes) + len(failing_tests):
+        _render_failing(failing_nodes, failing_tests, days)
+    if warnings:
+        _render_warnings(warn_nodes, warn_tests)
+    if not stale.empty:
+        _render_stale(stale)
+    if not drops.empty:
+        _render_drops(drops)
+    if len(skipped_nodes) + len(skipped_tests):
+        _render_skipped(skipped_nodes, skipped_tests)
+
+    with st.container(border=True):
+        _render_latest_build()
+    view = ui.section(["Recent runs", "Scheduled jobs"], "home")
+    if view == "Recent runs":
+        _render_recent_runs()
+    else:
+        _, summary, _ = job_report(days)
+        scheduled = summary[summary["JOB_TYPE"].isin(JOB_SCHEDULES)].copy()
+        selected = ui.table(to_datetime(scheduled, "LAST_STARTED"), key="home_jobs", columns={
+            "JOB_LABEL": "Job", "SCHEDULE": "UK schedule", "LAST_STARTED": ui.datetime_column("Last run"),
+            "MISSING": "Missing", "NEXT_EXPECTED": "Next expected",
+        })
+        if selected is not None and pd.notna(selected["LAST_INVOCATION_ID"]):
+            nav.open_run(selected["LAST_INVOCATION_ID"])

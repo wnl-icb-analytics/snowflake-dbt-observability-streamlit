@@ -3,7 +3,6 @@
 import heapq
 from collections import defaultdict, deque
 
-from database import run_query
 from config import (
     DEFAULT_LOOKBACK_DAYS,
     ELEMENTARY_SCHEMA,
@@ -12,6 +11,7 @@ from config import (
     SLOWDOWN_MIN_PRIOR_RUNS,
     SLOWDOWN_RATIO,
 )
+from database import run_query
 
 
 def get_runtime_summary(days: int = DEFAULT_LOOKBACK_DAYS):
@@ -101,7 +101,8 @@ def get_slowdowns(days: int = DEFAULT_LOOKBACK_DAYS):
             r.generated_at,
             TRY_TO_TIMESTAMP(r.generated_at) as ran_at,
             COALESCE(i.command, '') as command,
-            COALESCE(i.selected, '') as selected,
+            COALESCE(i.yaml_selector, i.selected, '') as selected,
+            i.full_refresh,
             ROW_NUMBER() OVER (PARTITION BY r.unique_id ORDER BY r.generated_at DESC) as rn
         FROM {ELEMENTARY_SCHEMA}.dbt_run_results r
         JOIN {ELEMENTARY_SCHEMA}.dbt_invocations i ON i.invocation_id = r.invocation_id
@@ -120,6 +121,7 @@ def get_slowdowns(days: int = DEFAULT_LOOKBACK_DAYS):
             ON l.unique_id = r.unique_id
             AND l.command = r.command
             AND l.selected = r.selected
+            AND EQUAL_NULL(l.full_refresh, r.full_refresh)
         WHERE r.rn > 1 AND r.ran_at >= DATEADD(day, -{SLOWDOWN_BASELINE_DAYS}, l.ran_at)
         GROUP BY r.unique_id
     ),

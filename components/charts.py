@@ -194,11 +194,8 @@ def test_status_history_chart(df: pd.DataFrame, height: int = 140) -> alt.Chart:
     if df.empty:
         return alt.Chart().mark_text().encode(text=alt.value("No data"))
 
-    status_order = ["pass", "warn", "fail", "error"]
-    color_scale = alt.Scale(
-        domain=status_order,
-        range=["#28a745", "#ffc107", "#dc3545", "#dc3545"],
-    )
+    status_order = ["pass", "warn", "fail", "error", "skipped"]
+    color_scale = alt.Scale(domain=status_order)
 
     chart = (
         alt.Chart(df)

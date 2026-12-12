@@ -4,13 +4,20 @@ Used by the Home page and the Run-detail view so both surfaces get the same
 parsed-error / test-detail experience from a single implementation.
 """
 
-import re
 import json
+import re
+
 import pandas as pd
 import streamlit as st
+from snowflake.snowpark.exceptions import SnowparkSQLException
 
 from components import nav
-from components.formatting import format_timestamp, format_when, is_missing, issue_status
+from components.formatting import (
+    format_timestamp,
+    format_when,
+    is_missing,
+    issue_status,
+)
 from database import run_query
 from services.jobs_service import commit_url, job_label
 
@@ -24,10 +31,10 @@ def _present(value) -> bool:
 
 # --- model error parsing ----------------------------------------------------
 
-_ERROR_CLASS_RE = re.compile(r"([A-Za-z][A-Za-z ]*?Error)\s+in\s+(?:model|test|seed|snapshot)", re.I)
+_ERROR_CLASS_RE = re.compile(r"([A-Za-z][A-Za-z ]*?Error)\s+in\s+(?:model|test|seed|snapshot)", re.IGNORECASE)
 _SNOWFLAKE_CODE_RE = re.compile(r"\[Snowflake\]\s*(\d+)\s*\(([0-9A-Za-z]+)\)")
-_MISSING_OBJECT_RE = re.compile(r"Object '([^']+)' does not exist or not authorized", re.I)
-_INVALID_IDENTIFIER_RE = re.compile(r"invalid identifier '([^']+)'", re.I)
+_MISSING_OBJECT_RE = re.compile(r"Object '([^']+)' does not exist or not authorized", re.IGNORECASE)
+_INVALID_IDENTIFIER_RE = re.compile(r"invalid identifier '([^']+)'", re.IGNORECASE)
 _COMPILED_LOC_RE = re.compile(r"\(in (compiled/[^)]+)\)")
 
 
@@ -198,7 +205,7 @@ def _inspect_query(kind, model_fqn, column, accepted):
     return None
 
 
-def render_test_issue_card(row, key_prefix, note=None, broke=None, broke_invocation_id=None):
+def render_test_issue_card(row, key_prefix, note=None, broke=None, broke_invocation_id=None, show_link=True):
     """Expandable card for one failing/warning test: what it checks, how many
     rows failed, accepted values, source, and a button to pull the failing rows.
     note = extra caption line; broke = where_it_broke() line;
@@ -280,11 +287,11 @@ def render_test_issue_card(row, key_prefix, note=None, broke=None, broke_invocat
                     else:
                         st.caption(f"{len(res)} row(s)" + (" (showing first 500)" if len(res) > 500 else ""))
                         st.dataframe(res.head(500), width="stretch", hide_index=True)
-                except Exception as e:
+                except SnowparkSQLException as e:
                     st.error(f"Could not run query: {e}")
                 st.caption("Reconstructed query" if reconstructed else "Query captured by elementary")
                 st.code(query_sql, language="sql")
 
-        if tuid and st.button("View test", key=f"{key_prefix}_view_{tuid}"):
+        if show_link and tuid and st.button("View test", key=f"{key_prefix}_view_{tuid}"):
             nav.open_test(tuid)
         _first_run_button(broke_invocation_id, f"{key_prefix}_first_run_{tuid or loc}")
