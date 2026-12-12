@@ -25,24 +25,12 @@ def _calculate_test_resolution_metrics(history_df: pd.DataFrame):
     df = to_datetime(history_df.copy(), "DETECTED_AT")
     df["DETECTED_AT"] = df["DETECTED_AT"].dt.tz_localize(None)
     df["DATE"] = df["DETECTED_AT"].dt.floor("D")
-    df["IS_FAIL"] = df["STATUS"].isin(["fail", "error"])
-    df["IS_PASS"] = df["STATUS"] == "pass"
-
-    failed_runs = (
-        df[df["IS_FAIL"]]
-        .groupby("DATE")
-        .size()
-        .rename("FAILED_TEST_RUNS")
-    )
-    distinct_failing = (
-        df[df["IS_FAIL"]]
-        .groupby("DATE")["TEST_UNIQUE_ID"]
-        .nunique()
-        .rename("DISTINCT_TESTS_FAILING")
-    )
+    failures = df[df["STATUS"].str.lower().isin(["fail", "error"])]
+    daily_failures = failures.groupby("DATE")
 
     episodes = []
-    for test_unique_id, group in df.sort_values("DETECTED_AT").groupby("TEST_UNIQUE_ID"):
+    affected = df[df["TEST_UNIQUE_ID"].isin(failures["TEST_UNIQUE_ID"].unique())]
+    for test_unique_id, group in affected.sort_values("DETECTED_AT").groupby("TEST_UNIQUE_ID"):
         active_failure = None
         failure_runs = 0
 
@@ -70,29 +58,16 @@ def _calculate_test_resolution_metrics(history_df: pd.DataFrame):
 
     episodes_df = pd.DataFrame(episodes)
 
-    if episodes_df.empty:
-        resolved_daily = pd.Series(dtype="int64", name="RESOLVED_TESTS")
-    else:
-        resolved_daily = (
-            episodes_df.assign(DATE=episodes_df["RESOLVED_AT"].dt.floor("D"))
-            .groupby("DATE")
-            .size()
-            .rename("RESOLVED_TESTS")
-        )
-
-    all_dates = pd.date_range(df["DATE"].min(), df["DATE"].max(), freq="D")
-    daily_df = (
-        pd.DataFrame({"DATE": all_dates})
-        .merge(failed_runs.reset_index(), on="DATE", how="left")
-        .merge(distinct_failing.reset_index(), on="DATE", how="left")
-        .merge(resolved_daily.reset_index(), on="DATE", how="left")
-        .fillna(0)
+    all_dates = pd.date_range(df["DATE"].min(), df["DATE"].max(), freq="D", name="DATE")
+    daily_df = pd.DataFrame(
+        {
+            "FAILED_TEST_RUNS": daily_failures.size(),
+            "DISTINCT_TESTS_FAILING": daily_failures["TEST_UNIQUE_ID"].nunique(),
+            "RESOLVED_TESTS": 0 if episodes_df.empty else episodes_df["RESOLVED_AT"].dt.floor("D").value_counts(),
+        },
+        index=all_dates,
     )
-
-    for col in ["FAILED_TEST_RUNS", "DISTINCT_TESTS_FAILING", "RESOLVED_TESTS"]:
-        daily_df[col] = daily_df[col].astype(int)
-
-    return daily_df, episodes_df
+    return daily_df.fillna(0).astype(int).reset_index(), episodes_df
 
 
 def render():

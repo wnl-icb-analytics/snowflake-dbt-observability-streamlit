@@ -2,7 +2,40 @@ import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from components import detail, explorer, ui
+from page_modules.alerts import _calculate_test_resolution_metrics
 from services.jobs_service import expected_slots, match_slots
+
+
+def test_alerts_keep_daily_counts_when_no_tests_recover():
+    history = pd.DataFrame({
+        "TEST_UNIQUE_ID": ["a", "a", "b"],
+        "STATUS": ["fail", "error", "warn"],
+        "DETECTED_AT": ["2026-12-01 06:00", "2026-12-01 07:00", "2026-12-03 06:00"],
+    })
+    daily, episodes = _calculate_test_resolution_metrics(history)
+    assert episodes.empty
+    assert daily["DATE"].tolist() == list(pd.date_range("2026-12-01", periods=3))
+    assert daily["FAILED_TEST_RUNS"].tolist() == [2, 0, 0]
+    assert daily["DISTINCT_TESTS_FAILING"].tolist() == [1, 0, 0]
+    assert daily["RESOLVED_TESTS"].tolist() == [0, 0, 0]
+
+
+def test_alerts_count_resolutions_on_the_day_of_the_pass():
+    history = pd.DataFrame({
+        "TEST_UNIQUE_ID": ["a", "a"],
+        "STATUS": ["fail", "pass"],
+        "DETECTED_AT": ["2026-12-01 23:00", "2026-12-02 01:00"],
+    })
+    daily, episodes = _calculate_test_resolution_metrics(history)
+    assert daily["RESOLVED_TESTS"].tolist() == [0, 1]
+    assert episodes["RESOLUTION_HOURS"].tolist() == [2]
+
+
+def test_alerts_show_zero_counts_for_warnings_only():
+    history = pd.DataFrame([{"TEST_UNIQUE_ID": "a", "STATUS": "warn", "DETECTED_AT": "2026-12-01 06:00"}])
+    daily, episodes = _calculate_test_resolution_metrics(history)
+    assert episodes.empty
+    assert daily.set_index("DATE").values.tolist() == [[0, 0, 0]]
 
 
 def test_dispatch_uses_london_time_and_excludes_first():
