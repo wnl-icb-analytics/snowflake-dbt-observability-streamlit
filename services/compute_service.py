@@ -1,15 +1,16 @@
 """Read only the restricted production summaries in the observability schema."""
 
 from config import ELEMENTARY_SCHEMA
-from database import optional_query
+from database import compute_query, optional_query
 from services.jobs_service import job_type_sql
 
 
 def compute_summary(days, by_warehouse=False):
     dimension = "c.warehouse_size" if by_warehouse else "c.unique_id"
-    return optional_query(
+    return compute_query(
         f"""
         SELECT {dimension}, {job_type_sql()} AS job_type,
+            BOOLOR_AGG(c.removed) AS removed, MAX(c.refreshed_at) AS refreshed_at,
             COUNT(DISTINCT c.invocation_id) AS builds,
             SUM(c.statements) AS statements, SUM(c.attributed) AS attributed,
             SUM(c.credits) AS credits, SUM(c.scan_gb) AS scan_gb,
@@ -25,9 +26,10 @@ def compute_summary(days, by_warehouse=False):
 
 
 def compute_history(unique_id, days):
-    return optional_query(
+    return compute_query(
         f"""
-        SELECT invocation_id, LISTAGG(warehouse_size, ', ') WITHIN GROUP (ORDER BY warehouse_size) AS sizes,
+        SELECT invocation_id, MAX(refreshed_at) AS refreshed_at,
+            LISTAGG(warehouse_size, ', ') WITHIN GROUP (ORDER BY warehouse_size) AS sizes,
             SUM(statements) AS statements, SUM(attributed) AS attributed, SUM(credits) AS credits,
             SUM(scan_gb) AS scan_gb, SUM(local_gb) AS local_gb, SUM(remote_gb) AS remote_gb,
             SUM(queue_s) AS queue_s, SUM(compute_s) AS compute_s
@@ -40,15 +42,17 @@ def compute_history(unique_id, days):
 
 
 def repeated_reads(days):
-    return optional_query(
+    return compute_query(
         f"""
         WITH builds AS (
-            SELECT unique_id, invocation_id, COUNT(DISTINCT consumer_id) AS consumers,
+            SELECT unique_id, invocation_id, BOOLOR_AGG(removed) AS removed, MAX(refreshed_at) AS refreshed_at,
+                COUNT(DISTINCT consumer_id) AS consumers,
                 SUM(statements) AS statements, SUM(scan_gb) AS scan_gb
             FROM {ELEMENTARY_SCHEMA}.dbt_view_reads
             WHERE run_at >= DATEADD(day, ?, SYSDATE()) GROUP BY 1, 2
         )
-        SELECT unique_id, COUNT(*) AS builds, COUNT_IF(statements > 1) AS repeated,
+        SELECT unique_id, BOOLOR_AGG(removed) AS removed, MAX(refreshed_at) AS refreshed_at,
+            COUNT(*) AS builds, COUNT_IF(statements > 1) AS repeated,
             MAX(consumers) AS max_consumers, SUM(statements) AS reads, SUM(scan_gb) AS scan_gb
         FROM builds GROUP BY 1 HAVING COUNT_IF(statements > 1) > 0 ORDER BY scan_gb DESC
     """,
@@ -125,7 +129,7 @@ def unchanged_inputs(days):
             i.yaml_selector,
             i.full_refresh,
             i.run_started_at::timestamp_ntz as started_utc,
-            lag(iff(r.status = 'success', i.run_started_at::timestamp_ntz, null))
+            lag(iff(r.status = 'success', i.run_started_at::timestamp_ntz, null)) ignore nulls
                 over (partition by r.unique_id order by i.run_started_at::timestamp_ntz) as previous_success_utc
         from {ELEMENTARY_SCHEMA}.dbt_run_results r
         join {ELEMENTARY_SCHEMA}.dbt_invocations i using (invocation_id)

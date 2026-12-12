@@ -130,6 +130,8 @@ def test_compute_credit_share_keeps_unattributed_rows(monkeypatch):
         {
             "UNIQUE_ID": ["model.x.one", "model.x.two", "model.x.three"],
             "JOB_TYPE": ["daily"] * 3,
+            "REMOVED": [False, True, False],
+            "REFRESHED_AT": [pd.Timestamp("2026-12-01")] * 3,
             "BUILDS": [1] * 3,
             "CREDITS": [0.1, 0.3, None],
             "ATTRIBUTED": [1, 1, 0],
@@ -148,3 +150,115 @@ def test_compute_credit_share_keeps_unattributed_rows(monkeypatch):
     assert len(rows) == 3
     assert rows.iloc[0]["SHARE"] == 0.25
     assert pd.isna(rows.iloc[2]["SHARE"])
+    assert rows.iloc[1]["NAME"] == "two (removed)"
+
+
+def test_switching_jobs_resets_invalid_comparison_date(monkeypatch):
+    monkeypatch.setattr(detail, "compute_history", lambda *args: None)
+    app = AppTest.from_string("""
+import pandas as pd
+import streamlit as st
+from components import nav, detail
+
+def model(uid):
+    runs = pd.DataFrame([{
+        "AT": pd.Timestamp("2026-12-01") + pd.Timedelta(days=n),
+        "INVOCATION_ID": str(n), "STATUS": "success", "EXECUTION_TIME": float(n),
+        "GIT_SHA": "abc", "JOB_TYPE": "daily" if n < 4 else "weekly",
+        "COMMAND": "build", "SELECTION": "a", "FULL_REFRESH": False,
+    } for n in reversed(range(8))])
+    detail.performance(uid, runs)
+
+st.navigation([nav.page(lambda: None, "Models", ":material/home:", {"model": model}, default=True)]).run()
+""")
+    app.query_params["model"] = "some"
+    app.run()
+    assert not app.exception
+    assert app.selectbox[1].value.day == 7
+    app.selectbox[0].select("Daily build").run()
+    assert not app.exception
+    assert app.selectbox[1].value.day == 3
+    assert app.dataframe[0].value.iloc[0]["Before"] == 0.5
+
+
+def test_removed_model_keeps_historical_runs(monkeypatch):
+    from page_modules import model_detail
+
+    history = pd.DataFrame(
+        {
+            "NAME": ["old_model"],
+            "GENERATED_AT": ["2026-12-01"],
+            "STATUS": ["success"],
+            "JOB_TYPE": ["daily"],
+            "GIT_SHA": ["abc"],
+            "EXECUTION_TIME": [7.0],
+            "INVOCATION_ID": ["x"],
+        }
+    )
+    monkeypatch.setattr(model_detail, "get_model_details", lambda uid: pd.DataFrame())
+    monkeypatch.setattr(model_detail, "get_model_run_history", lambda *args: history)
+    monkeypatch.setattr(ui, "section", lambda *args: "Runs")
+    app = AppTest.from_string(
+        "from page_modules import model_detail; model_detail.render('model.x.old_model')"
+    ).run()
+    assert not app.exception
+    assert "Removed" in app.info[0].value
+    assert app.dataframe[0].value.iloc[0]["EXECUTION_TIME"] == 7.0
+
+
+def test_no_owner_fallback_without_viewer_connection(monkeypatch):
+    import database
+    from services import compute_service
+
+    def forbidden(*args):
+        raise AssertionError("Compute must never use the owner connection")
+
+    monkeypatch.setattr(database, "run_query", forbidden)
+    monkeypatch.setattr(database.st, "session_state", {})
+    assert compute_service.compute_summary(7) is None
+    assert compute_service.compute_history("model.x.some", 7) is None
+    assert compute_service.repeated_reads(7) is None
+
+
+def test_parent_lookup_includes_seeds_and_snapshots(monkeypatch):
+    import sqlite3
+
+    from config import ELEMENTARY_SCHEMA
+    from services import tests_service
+
+    with sqlite3.connect(":memory:") as db:
+        db.create_function("CONCAT_WS", -1, lambda sep, *values: sep.join(values))
+        db.create_function("CONTAINS", 2, lambda text, term: term in text)
+        db.create_function("STARTSWITH", 2, str.startswith)
+        db.execute("""CREATE TABLE dbt_tests (unique_id, name, short_name, test_column_name,
+                    original_path, parent_model_unique_id)""")
+        for kind in ("model", "seed", "snapshot"):
+            db.execute(f"""CREATE TABLE dbt_{kind}s (unique_id, name, alias, database_name, schema_name,
+                       original_path, path)""")
+            db.execute(f"INSERT INTO dbt_{kind}s VALUES (?, ?, 'alias', 'db', 'schema', '', '')", (kind, kind))
+            db.execute("INSERT INTO dbt_tests VALUES (?, 'check', 'check', 'col', '', ?)", (f"test.{kind}", kind))
+
+        def read(sql, params):
+            return pd.read_sql_query(sql.replace(f"{ELEMENTARY_SCHEMA}.", ""), db, params=params)
+
+        monkeypatch.setattr(explorer, "run_query", read)
+        for kind in ("model", "seed", "snapshot"):
+            assert explorer.search(f"test.{kind}").iloc[0]["context"] == f"{kind} · col"
+        assert len(db.execute(tests_service.TEST_PARENTS.replace(f"{ELEMENTARY_SCHEMA}.", "")).fetchall()) == 3
+
+
+def test_compute_uses_viewer_cursor_without_sharing_results(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from snowflake.connector import ProgrammingError
+
+    import database
+
+    viewer = MagicMock()
+    cursor = viewer.cursor.return_value.__enter__.return_value
+    cursor.fetch_pandas_all.return_value = pd.DataFrame({"CREDITS": [1.5]})
+    monkeypatch.setattr(database.st, "session_state", {"_compute_connection": viewer})
+    assert database.compute_query("SELECT ?", (1,)).iloc[0]["CREDITS"] == 1.5
+    cursor.execute.assert_called_once_with("SELECT ?", (1,))
+    cursor.execute.side_effect = ProgrammingError("insufficient privileges", errno=3001)
+    assert database.compute_query("SELECT ?", (1,)) is None

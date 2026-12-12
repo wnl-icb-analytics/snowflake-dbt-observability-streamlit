@@ -4,6 +4,7 @@ import pandas as pd
 import streamlit as st
 
 from components import nav, ui
+from components.formatting import format_timestamp
 from services import compute_service as service
 from services.jobs_service import job_label
 
@@ -40,9 +41,11 @@ def render():
     with st.spinner("Loading Snowflake query metrics..."):
         df = service.repeated_reads(days) if reads else service.compute_summary(days, warehouse)
     if df is None:
-        st.info("The compute view is unavailable. The platform team can install the views in sql/compute.sql.")
+        st.info("Compute metrics require an engineering role and a configured viewer connection.")
         return
     df = df.copy()
+    if not df.empty:
+        st.caption(f"Snapshot refreshed {format_timestamp(df['REFRESHED_AT'].max())} UK time · every three hours")
     if reads:
         st.caption(
             "Direct SQL references to current staging and modelling views. A statement can read several views. "
@@ -60,13 +63,17 @@ def render():
             prefix = "test." if section == "Tests" else "model."
             df = df[df["UNIQUE_ID"].str.startswith(prefix)].copy()
         df["JOB"] = df["JOB_TYPE"].map(job_label)
-        job = st.selectbox("Job", ["All jobs"] + sorted(df["JOB"].unique()), key="explore_compute_job")
+        jobs = ["All jobs"] + sorted(df["JOB"].unique())
+        if st.session_state.get("explore_compute_job", "All jobs") not in jobs:
+            del st.session_state["explore_compute_job"]
+        job = st.selectbox("Job", jobs, key="explore_compute_job")
         if job != "All jobs":
             df = df[df["JOB"] == job]
         columns = {"JOB": "Job", "BUILDS": "Invocations", **metrics()}
     if not warehouse:
         df = df.copy()
         df["NAME"] = df["UNIQUE_ID"].str.split(".").str[2]
+        df.loc[df["REMOVED"], "NAME"] += " (removed)"
         df = ui.contains(df, ["UNIQUE_ID"], st.text_input("Search", key="explore_compute_search"))
     if df.empty:
         ui.empty_state("No matching statements")

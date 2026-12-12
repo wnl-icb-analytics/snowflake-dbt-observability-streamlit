@@ -72,7 +72,7 @@ def get_model_run_history(unique_id: str, days: int = DEFAULT_LOOKBACK_DAYS):
             generated_at,
             message
         FROM {ELEMENTARY_SCHEMA}.dbt_run_results
-        WHERE unique_id = ?
+        WHERE unique_id = ? AND resource_type IN ('model', 'snapshot', 'seed')
         AND generated_at >= DATEADD(day, -{days}, SYSDATE())
     ),
     row_counts AS (

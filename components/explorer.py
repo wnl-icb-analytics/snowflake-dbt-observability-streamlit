@@ -8,6 +8,7 @@ from components import nav
 from components.formatting import json_list
 from config import DBT_REPO_URL, ELEMENTARY_SCHEMA
 from database import run_query
+from services.tests_service import TEST_PARENTS
 
 
 def search(term):
@@ -24,7 +25,7 @@ def search(term):
                 CONCAT_WS(' ', t.name, t.unique_id, COALESCE(t.short_name, ''), COALESCE(m.name, ''),
                     COALESCE(t.test_column_name, ''), COALESCE(m.schema_name, ''), COALESCE(t.original_path, ''))
             FROM {ELEMENTARY_SCHEMA}.dbt_tests t
-            LEFT JOIN {ELEMENTARY_SCHEMA}.dbt_models m ON m.unique_id = t.parent_model_unique_id
+            LEFT JOIN ({TEST_PARENTS}) m ON m.unique_id = t.parent_model_unique_id
         )
         SELECT kind, name, unique_id, context FROM catalogue
         WHERE CONTAINS(LOWER(keywords), LOWER(?))

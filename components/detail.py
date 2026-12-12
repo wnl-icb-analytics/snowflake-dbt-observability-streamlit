@@ -85,10 +85,16 @@ def performance(unique_id, history):
     if costs is not None:
         df = df.merge(costs, on="INVOCATION_ID", how="left")
         st.caption(COVERAGE)
+        if not costs.empty:
+            st.caption(f"Snapshot refreshed {format_timestamp(costs['REFRESHED_AT'].max())} UK time")
     else:
         st.info("Snowflake metrics are unavailable. Showing dbt timings.")
     df["JOB"] = df["JOB_TYPE"].map(job_label)
-    job = st.selectbox("Workload", df["JOB"].unique(), key=f"workload_{unique_id}")
+    jobs = list(df["JOB"].unique())
+    job_key = f"workload_{unique_id}"
+    if job_key in st.session_state and st.session_state[job_key] not in jobs:
+        del st.session_state[job_key]
+    job = st.selectbox("Workload", jobs, key=job_key)
     df = df[df["JOB"] == job].copy()
     df["WORKLOAD"] = df["COMMAND"].fillna("") + " " + df["SELECTION"].fillna("")
     if df["WORKLOAD"].nunique() > 1:
@@ -140,13 +146,19 @@ def performance(unique_id, history):
             "statement. Sample counts are before / after. Choose the first run after a change."
         )
         choices = comparable.drop_duplicates("AT").sort_values("AT").iloc[1:]
-        labels = {r.AT: f"{format_timestamp(r.AT)} · {str(r.GIT_SHA or '')[:7]}" for r in choices.itertuples()}
+        labels = {
+            r.AT: f"{format_timestamp(r.AT)} · {str(r.GIT_SHA or '')[:7]} · {r.INVOCATION_ID[:8]}"
+            for r in choices.itertuples()
+        }
+        key = f"compare_{unique_id}"
+        if key in st.session_state and st.session_state[key] not in labels:
+            del st.session_state[key]
         boundary = st.selectbox(
             "First run after change",
             list(labels),
             index=len(labels) // 2,
             format_func=labels.get,
-            key=f"compare_{unique_id}",
+            key=key,
         )
         summary = comparison(comparable, boundary)
         if not summary.empty:

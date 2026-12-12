@@ -10,6 +10,7 @@ st.set_page_config(**PAGE_CONFIG)
 
 from components import nav
 from components.explorer import quick_search
+from database import init_compute_connection
 from page_modules import (
     alerts,
     compute,
@@ -63,6 +64,7 @@ PAGES = {
 
 
 def main():
+    init_compute_connection()
     st.logo(LOGO_PATH)
     current = st.navigation(PAGES)
     with st.sidebar:

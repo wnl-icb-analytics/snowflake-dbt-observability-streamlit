@@ -69,12 +69,12 @@ def _owners(details) -> list[str]:
 
 def render(unique_id: str):
     details_df = get_model_details(unique_id)
+    days = nav.days()
     if details_df.empty:
-        st.error(f"Model not found: {unique_id}")
+        _historical_model(unique_id, days)
         return
 
     details = details_df.iloc[0]
-    days = nav.days()
     ui.page_header(details["NAME"], f"`{unique_id}`")
 
     owners = _owners(details)
@@ -138,6 +138,20 @@ def render(unique_id: str):
 
         st.subheader("Recent runs")
         detail.history_table(history.head(5), "model_recent")
+
+
+def _historical_model(unique_id, days):
+    history = get_model_run_history(unique_id, days).rename(columns={"GENERATED_AT": "AT"})
+    if history.empty:
+        ui.empty_state(f"No current definition or runs in the last {days} days for {unique_id}")
+        return
+    ui.page_header(history.iloc[0]["NAME"], f"`{unique_id}`")
+    st.info("Removed from the current project. Showing recorded executions only.")
+    section = ui.section(["Performance", "Runs"], f"removed_{unique_id}")
+    if section == "Performance":
+        detail.performance(unique_id, history)
+    else:
+        detail.history_table(history, "removed_history")
 
 
 def _data(name, days):

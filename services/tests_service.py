@@ -4,6 +4,12 @@ from config import DEFAULT_LOOKBACK_DAYS, ELEMENTARY_SCHEMA
 from database import run_query
 from services.jobs_service import job_type_sql
 
+# Generic tests can target any of the three relation types.
+TEST_PARENTS = " UNION ALL ".join(
+    f"SELECT unique_id, name, alias, database_name, schema_name FROM {ELEMENTARY_SCHEMA}.dbt_{kind}"
+    for kind in ("models", "seeds", "snapshots")
+)
+
 
 def get_tests_summary(days: int = DEFAULT_LOOKBACK_DAYS, model_id=None):
     """Start with the manifest so unexecuted tests remain searchable."""
@@ -13,7 +19,7 @@ def get_tests_summary(days: int = DEFAULT_LOOKBACK_DAYS, model_id=None):
             COALESCE(t.test_namespace, t.type) AS test_namespace, t.severity, m.name AS table_name,
             COALESCE(m.schema_name, t.schema_name) AS schema_name, t.original_path
         FROM {ELEMENTARY_SCHEMA}.dbt_tests t
-        LEFT JOIN {ELEMENTARY_SCHEMA}.dbt_models m ON m.unique_id = t.parent_model_unique_id
+        LEFT JOIN ({TEST_PARENTS}) m ON m.unique_id = t.parent_model_unique_id
         {"WHERE t.parent_model_unique_id = ?" if model_id else ""}
     ), stats AS (
         SELECT r.test_unique_id, MAX_BY(r.status, r.detected_at) AS latest_status,
@@ -96,6 +102,6 @@ def get_test_details(test_unique_id: str):
         t.parent_model_unique_id, t.tags, t.original_path, m.database_name AS model_database,
         m.schema_name AS model_schema, COALESCE(m.alias, m.name) AS model_relation
     FROM manifest t FULL JOIN latest r ON t.unique_id = r.test_unique_id
-    LEFT JOIN {ELEMENTARY_SCHEMA}.dbt_models m ON t.parent_model_unique_id = m.unique_id
+    LEFT JOIN ({TEST_PARENTS}) m ON t.parent_model_unique_id = m.unique_id
     """
     return run_query(query, (test_unique_id, test_unique_id))
