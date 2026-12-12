@@ -4,7 +4,12 @@ import pandas as pd
 import streamlit as st
 
 from components import nav, ui
-from components.formatting import format_timestamp, status_label, to_datetime
+from components.formatting import (
+    elapsed_label,
+    format_timestamp,
+    status_label,
+    to_datetime,
+)
 from page_modules.compute import COVERAGE, metrics
 from services.compute_service import compute_history
 from services.jobs_service import commit_url, job_label
@@ -16,7 +21,9 @@ def executions(history):
 
 def duration(values, quantile=0.5):
     value = pd.to_numeric(values, errors="coerce").dropna().quantile(quantile)
-    return "N/A" if pd.isna(value) else f"{value:,.2f}s"
+    if pd.isna(value):
+        return "N/A"
+    return elapsed_label(value) if value >= 60 else f"{value:,.2f}s"
 
 
 def history_table(history, key):
@@ -28,7 +35,7 @@ def history_table(history, key):
         "STATUS_LABEL": "Status",
         "AT": ui.datetime_column("Run at"),
         "JOB": "Job",
-        "EXECUTION_TIME": ui.seconds_column("Duration"),
+        "EXECUTION_TIME": st.column_config.NumberColumn("Duration"),
         "COMMIT": st.column_config.LinkColumn("Commit", display_text=r".*/commit/(\w{7})"),
         "ROW_COUNT": st.column_config.NumberColumn("Rows", format="localized"),
         "FAILURES": st.column_config.NumberColumn("Failing rows", format="localized"),
@@ -37,7 +44,9 @@ def history_table(history, key):
         "SIZES": "Warehouse size",
         **metrics(),
     }
-    selected = ui.table(df, key=key, noun="runs", columns={k: v for k, v in columns.items() if k in df})
+    durations = [key for key in ("EXECUTION_TIME", "QUEUE_S", "COMPUTE_S") if key in df]
+    selected = ui.table(df, key=key, noun="runs", durations=durations,
+                        columns={k: v for k, v in columns.items() if k in df})
     if selected is not None and pd.notna(selected["INVOCATION_ID"]):
         nav.open_run(selected["INVOCATION_ID"])
 
@@ -114,7 +123,7 @@ def performance(unique_id, history):
             ("Executions", len(df)),
             ("Median", duration(df["EXECUTION_TIME"])),
             ("P95", duration(df["EXECUTION_TIME"], 0.95)),
-            ("Total time", f"{df['EXECUTION_TIME'].sum():,.1f}s" if df["EXECUTION_TIME"].notna().any() else "N/A"),
+            ("Total time", elapsed_label(df["EXECUTION_TIME"].sum(min_count=1)) or "N/A"),
         ]
     )
     if "STATEMENTS" in df:

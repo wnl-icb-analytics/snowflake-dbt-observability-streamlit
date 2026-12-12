@@ -130,6 +130,22 @@ def elapsed_label(seconds) -> str:
     return f"{hours}h {minutes:02d}m"
 
 
+def duration_clock(values: pd.Series) -> pd.Series:
+    """Fixed-width elapsed times sort chronologically in large text columns."""
+    ticks = (values * 10).round()
+    maximum = ticks.max()
+    width = max(2, len(str(int(maximum) // 36000))) if pd.notna(maximum) else 2
+
+    def clock(value):
+        if is_missing(value):
+            return ""
+        hours, remainder = divmod(int(value), 36000)
+        minutes, remainder = divmod(remainder, 600)
+        return f"{hours:0{width}d}:{minutes:02d}:{remainder / 10:04.1f}"
+
+    return ticks.map(clock)
+
+
 def format_hours(hours) -> str:
     """Format a number of hours compactly (e.g. '40m', '5.2h', '1.5d')."""
     if is_missing(hours):

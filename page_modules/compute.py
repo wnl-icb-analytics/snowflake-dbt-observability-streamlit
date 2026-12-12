@@ -4,7 +4,12 @@ import pandas as pd
 import streamlit as st
 
 from components import nav, ui
-from components.formatting import elapsed_label, format_timestamp, to_datetime
+from components.formatting import (
+    duration_clock,
+    elapsed_label,
+    format_timestamp,
+    to_datetime,
+)
 from services import compute_service as service
 from services.jobs_service import job_label
 
@@ -20,8 +25,8 @@ def metrics():
         "SCAN_GB": st.column_config.NumberColumn("Scanned GB", format="%.2f"),
         "LOCAL_GB": st.column_config.NumberColumn("Local spill GB", format="%.2f"),
         "REMOTE_GB": st.column_config.NumberColumn("Remote spill GB", format="%.2f"),
-        "QUEUE_S": ui.seconds_column("Queued"),
-        "COMPUTE_S": ui.seconds_column("SQL time"),
+        "QUEUE_S": st.column_config.NumberColumn("Queued"),
+        "COMPUTE_S": st.column_config.NumberColumn("SQL time"),
         "ATTRIBUTED": st.column_config.NumberColumn("Attributed", help="Statements with credit data"),
         "STATEMENTS": "Statements",
     }
@@ -123,6 +128,13 @@ def render():
     if warehouse:
         _warehouse_sizes(df)
         return
+    if not reads:
+        # These tables can exceed the pandas Styler cell limit.
+        st.caption("Queued and SQL time are cumulative across statements, shown as hours:minutes:seconds.")
+        df = df.copy()
+        for key, label in (("QUEUE_S", "Queued"), ("COMPUTE_S", "SQL time")):
+            df[key] = duration_clock(df[key])
+            columns[key] = st.column_config.TextColumn(label, help="Hours, minutes and seconds")
     selected = ui.table(
         df,
         key=f"compute_{section}",
@@ -191,8 +203,7 @@ def _warehouse_sizes(df):
         frame, config = ui.display_frame(totals, {
             "JOB": "Job", "WAREHOUSE_SIZE": "Size", "RUNS": st.column_config.NumberColumn("Runs"),
             "SHARE": st.column_config.ProgressColumn("Credit share", format="percent", min_value=0, max_value=1),
-            **metrics(), "QUEUE_S": st.column_config.NumberColumn("Queued"),
-            "COMPUTE_S": st.column_config.NumberColumn("SQL time"),
+            **metrics(),
         }, durations=("QUEUE_S", "COMPUTE_S"))
         st.dataframe(frame, column_config=config, hide_index=True, width="stretch")
 

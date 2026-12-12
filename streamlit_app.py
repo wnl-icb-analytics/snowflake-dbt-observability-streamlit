@@ -1,6 +1,8 @@
 """dbt Observability Dashboard - Main entry point."""
 
 import os
+import tomllib
+from pathlib import Path
 
 import streamlit as st
 
@@ -28,6 +30,7 @@ from page_modules import (
 )
 
 LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "dbt-logo.svg")
+PROJECT = Path(__file__).with_name("pyproject.toml")
 
 DETAIL_VIEWS = {
     "model": model_detail.render,
@@ -70,6 +73,9 @@ def main():
     with st.sidebar:
         quick_search()
         nav.time_range_control()
+        if PROJECT.is_file():
+            version = tomllib.loads(PROJECT.read_text(encoding="utf-8"))["project"]["version"]
+            st.caption(f"dbt Observability · v{version}")
     current.run()
 
 

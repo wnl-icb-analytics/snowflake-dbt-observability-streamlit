@@ -4,7 +4,7 @@ import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from components import charts, detail, explorer, ui
-from components.formatting import elapsed_label, warning_age
+from components.formatting import duration_clock, elapsed_label, warning_age
 from components.issue_cards import describe_test_warning
 from page_modules.alerts import _calculate_test_resolution_metrics
 from page_modules.home import _warning_table
@@ -362,6 +362,13 @@ def test_elapsed_labels_keep_short_waits_and_round_long_totals():
     ]
 
 
+def test_duration_clock_sorts_beyond_a_day_and_keeps_missing_times_blank():
+    times = pd.Series([360000, 75685.37, 0, 59.99, 49414.837, None])
+    labels = duration_clock(times)
+    assert labels.tolist() == ["100:00:00.0", "021:01:25.4", "000:00:00.0", "000:01:00.0", "013:43:34.8", ""]
+    assert labels.iloc[:-1].sort_values().index.equals(times.dropna().sort_values().index)
+
+
 def test_warehouse_comparisons_exclude_mixed_runs_and_partial_credits(monkeypatch):
     from services import compute_service
 
@@ -420,8 +427,8 @@ def test_compute_credit_share_keeps_unattributed_rows(monkeypatch):
             "SCAN_GB": [2.0] * 3,
             "LOCAL_GB": [0.0] * 3,
             "REMOTE_GB": [0.0] * 3,
-            "QUEUE_S": [0.0] * 3,
-            "COMPUTE_S": [0.1] * 3,
+            "QUEUE_S": [49414.8, 0.0, None],
+            "COMPUTE_S": [75685.4, 0.1, None],
         }
     )
     monkeypatch.setattr(compute_service, "compute_summary", lambda *args: data)
@@ -432,6 +439,8 @@ def test_compute_credit_share_keeps_unattributed_rows(monkeypatch):
     assert rows.iloc[0]["SHARE"] == 0.25
     assert pd.isna(rows.iloc[2]["SHARE"])
     assert rows.iloc[1]["NAME"] == "two (removed)"
+    assert rows["QUEUE_S"].tolist() == ["13:43:34.8", "00:00:00.0", ""]
+    assert rows["COMPUTE_S"].tolist() == ["21:01:25.4", "00:00:00.1", ""]
 
 
 def test_switching_jobs_resets_invalid_comparison_date(monkeypatch):
