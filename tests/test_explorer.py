@@ -28,7 +28,7 @@ def test_parallel_paths_limit_the_effect_of_a_faster_model():
         length, impact, limits = chain_impact(durations, edges, cut)
         assert length == 140
         assert impact == {"a": 5, "end": 40 * cut}
-        assert limits == {"a": "b"}
+        assert limits == {"a": ["b", "end"]}
     _, impact, limits = chain_impact(durations, edges, 0.02)
     assert impact["a"] == 2 and limits == {}
     assert durations["a"] == 100
@@ -37,8 +37,52 @@ def test_parallel_paths_limit_the_effect_of_a_faster_model():
 def test_equal_paths_and_cycles_do_not_claim_savings():
     _, impact, limits = chain_impact({"a": 100, "b": 100}, [], 0.5)
     assert not any(impact.values())
-    assert limits == {"a": "b"}
+    assert limits == {"a": ["b"]}
     assert chain_impact({"a": 1, "b": 1}, [("a", "b"), ("b", "a")], 0.5) == (None, {}, {})
+
+
+def test_comparison_shows_separate_paths_and_only_shortens_the_chosen_model():
+    times = {"a": 120, "b": 60, "c": 160}
+    length, impact, limits = chain_impact(times, [("b", "a")], .25)
+    assert length == 180 and impact["a"] == 20 and limits == {"a": ["c"]}
+    chart = charts.path_comparison_chart(["a", "b"], limits["a"], "a", 25, {k: k for k in times}, times)
+    chart.to_dict()
+    blocks = chart.layer[0].data
+    assert blocks["Duration"].tolist() == ["2m 00s", "1m 00s", "1m 30s", "1m 00s", "2m 40s"]
+    assert blocks["Finish"].tolist() == ["2m 00s", "3m 00s", "1m 30s", "2m 30s", "2m 40s"]
+
+
+def test_build_picker_resets_on_workload_change_and_honours_requested_build(monkeypatch):
+    from page_modules import performance
+
+    runs = pd.DataFrame([
+        {"JOB_TYPE": job, "INVOCATION_ID": f"{job}{n}", "RUN_STARTED_AT": f"2026-12-0{n} 06:00",
+         "RUN_COMPLETED_AT": f"2026-12-0{n} 06:15", "TARGET_NAME": "prod", "COMMAND": "build",
+         "MODELS_RUN": 1, "FAIL_COUNT": 0, "TESTS_FAILED": 0, "SKIPPED_COUNT": 0, "TRIGGER_TYPE": "schedule"}
+        for job in ("weekly", "daily") for n in (1, 2)
+    ])
+    get_models = Mock(return_value=pd.DataFrame())
+    monkeypatch.setattr(performance, "get_invocations", lambda days: runs)
+    monkeypatch.setattr(performance, "get_build_models", get_models)
+    app = AppTest.from_string("""
+import streamlit as st
+from components import nav
+from page_modules import performance
+st.button("Inspect", on_click=performance._inspect_build, args=("weekly", "weekly1"))
+st.navigation([nav.page(lambda: performance._render_build(7), "Performance", ":material/speed:", {}, default=True)]).run()
+""").run()
+    assert app.selectbox[1].value == "daily2"
+    app.selectbox[1].select("daily1").run()
+    assert app.selectbox[1].value == "daily1"
+    app.selectbox[0].select("weekly").run()
+    assert not app.exception and app.selectbox[1].value == "weekly2"
+    assert all("Weekly build" in option for option in app.selectbox[1].options)
+    get_models.assert_called_with("weekly2")
+    app.selectbox[0].select("daily").run()
+    assert app.selectbox[1].value == "daily2"
+    app.button[0].click().run()
+    assert app.selectbox[0].value == "weekly" and app.selectbox[1].value == "weekly1"
+    get_models.assert_called_with("weekly1")
 
 
 def test_performance_opens_with_the_whole_project_and_no_build_queries(monkeypatch):

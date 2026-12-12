@@ -311,7 +311,7 @@ def longest_chain(start: dict, end: dict, edges, tolerance: float = 1.0) -> list
 
 
 def chain_impact(durations, edges, reduction):
-    """Return chain length, reductions and the longest model on each limiting branch."""
+    """Return chain length, reductions and the paths that take over after each cut."""
     start, end = replay_schedule(durations, edges)
     if len(end) != len(durations) or not end:
         return None, {}, {}
@@ -323,9 +323,5 @@ def chain_impact(durations, edges, reduction):
         starts, revised = replay_schedule(faster, edges)
         impact[uid] = max(0, length - max(revised.values()))
         if impact[uid] + 1e-6 < durations[uid] * reduction:
-            alternate = longest_chain(starts, revised, edges, tolerance=0)
-            # Exclude steps shared by both paths, especially a common final model.
-            branch = [key for key in alternate if key not in chain]
-            if branch:
-                limits[uid] = max(branch, key=durations.get)
+            limits[uid] = longest_chain(starts, revised, edges, tolerance=0)
     return length, impact, limits

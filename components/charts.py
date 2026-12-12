@@ -131,6 +131,42 @@ def row_count_change_chart(df: pd.DataFrame, height: int = 250) -> alt.Chart:
     return (bars + zero_line).properties(height=height)
 
 
+def path_comparison_chart(original, other, chosen, faster, names, times):
+    """Lay out dependency paths on the same elapsed-time axis."""
+    paths = [("Original", original), ("Shortened", original)]
+    if other:
+        paths.append(("Other path", other))
+    blocks = []
+    for label, path in paths:
+        start = 0.0
+        for model in path:
+            seconds = times[model]
+            if label == "Shortened" and model == chosen:
+                seconds *= 1 - faster / 100
+            end = start + seconds
+            group = "Selected model" if model == chosen else "Other path" if label == "Other path" else "Rest of path"
+            blocks.append({"Path": label, "Model": names[model], "Group": group,
+                           "Start": start / 60, "End": end / 60,
+                           "Duration": elapsed_label(seconds), "Finish": elapsed_label(end)})
+            start = end
+    data = pd.DataFrame(blocks)
+    axis = alt.Scale(domain=[0, max(0.1, data["End"].max() * 1.18)])
+    order = [label for label, _ in paths]
+    bars = alt.Chart(data).mark_bar(size=30, strokeWidth=1, strokeOpacity=0.45, stroke="white").encode(
+        x=alt.X("Start:Q", title="Minutes since start", scale=axis),
+        x2="End:Q",
+        y=alt.Y("Path:N", sort=order, title=None),
+        color=alt.Color("Group:N", title=None, legend=alt.Legend(orient="bottom")),
+        tooltip=["Model:N", "Duration:N", "Finish:N"],
+    )
+    labels = alt.Chart(data.groupby("Path", as_index=False).tail(1)).mark_text(
+        align="left", dx=6
+    ).encode(x="End:Q", y=alt.Y("Path:N", sort=order, title=None), text="Finish:N")
+    finish = data.loc[data["Path"] != "Original", "End"].max()
+    rule = alt.Chart(pd.DataFrame({"Finish": [finish]})).mark_rule(strokeDash=[5, 4]).encode(x="Finish:Q")
+    return (bars + labels + rule).properties(height=52 * len(paths))
+
+
 def top_models_bar_chart(df: pd.DataFrame, height: int = 400) -> alt.Chart:
     """Horizontal bar chart for slowest models."""
     if df.empty:

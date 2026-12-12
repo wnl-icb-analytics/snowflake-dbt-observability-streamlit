@@ -8,7 +8,7 @@
 [project]
 name = "dbt-observability"
 requires-python = "~=3.11.0"
-version = "0.2.0"
+version = "0.2.1"
 description = "dbt observability dashboard"
 dependencies = [
     "streamlit[snowflake]>=1.53.1"

@@ -5,11 +5,10 @@ import json
 import streamlit as st
 
 from components import nav, ui
-from components.charts import top_models_bar_chart
+from components.charts import path_comparison_chart, top_models_bar_chart
 from components.formatting import (
     elapsed_label,
     format_duration,
-    is_missing,
     to_datetime,
     to_local,
 )
@@ -68,12 +67,13 @@ def _render_build(days):
                          key="explore_perf_job")
     choices = runs[runs["JOB_TYPE"] == job].sort_values("RUN_STARTED_AT", ascending=False)
     labels = {row["INVOCATION_ID"]: f"{_run_label(row)} · {row['INVOCATION_ID'][:8]}" for _, row in choices.iterrows()}
-    key = "explore_perf_build"
+    key = f"explore_perf_build_{job}"
     requested = st.session_state.pop("perf_requested_run", None)
     if requested and requested not in labels:
         st.info("This build is outside the available run list. Showing the latest build for this workload.")
-    if st.session_state.get(key) not in labels:
-        st.session_state.pop(key, None)
+    if requested or st.session_state.get("_perf_workload") != job or st.session_state.get(key) not in labels:
+        st.session_state[key] = requested if requested in labels else next(iter(labels))
+    st.session_state["_perf_workload"] = job
     uid = right.selectbox("Production build", list(labels), format_func=labels.get, key=key)
     run = choices[choices["INVOCATION_ID"] == uid].iloc[0]
     if run["FAIL_COUNT"] or run["TESTS_FAILED"] or run["SKIPPED_COUNT"]:
@@ -131,7 +131,6 @@ def _render_chain(models, impact, limits, length, faster, uid):
     rows["REDUCTION"] = rows["UNIQUE_ID"].map(impact)
     rows["SAVED"] = rows["EXECUTION_TIME"] * faster / 100
     rows["ESTIMATED"] = rows["EXECUTION_TIME"] - rows["SAVED"]
-    rows["LIMIT"] = rows["UNIQUE_ID"].map(limits).map(models.set_index("UNIQUE_ID")["NAME"])
     rows = rows.sort_values(["REDUCTION", "EXECUTION_TIME"], ascending=False)
     top = rows.iloc[0]
     st.subheader("Which model could shorten the build?")
@@ -142,25 +141,58 @@ def _render_chain(models, impact, limits, length, faster, uid):
         ("Model time saved", elapsed_label(top["SAVED"])),
         ("Estimated chain reduction", elapsed_label(top["REDUCTION"])),
     ])
-    if not is_missing(top["LIMIT"]):
-        gap = elapsed_label(top["REDUCTION"])
-        finish = f"{gap} behind the original path" if top["REDUCTION"] else "at the same time"
-        st.markdown(f"The parallel path through **{top['LIMIT']}** finishes {finish}. "
-                    f"Once it takes the lead, making **{top['NAME']}** faster on its own cannot shorten the chain further.")
+    if top["UNIQUE_ID"] in limits:
+        st.write(f"The build needs every path to finish. Cutting this model's runtime brings its path down "
+                 f"to {elapsed_label(length - top['SAVED'])}. Another path still takes "
+                 f"{elapsed_label(length - top['REDUCTION'])}, so it sets the new finish time.")
     tied = int(rows["REDUCTION"].round(1).eq(round(float(top["REDUCTION"]), 1)).sum())
     if tied > 1:
         st.caption(f"{tied} models give the same estimated reduction at this setting.")
-    st.caption(f"Estimated longest chain · {len(rows)} models · {format_duration(length) or '0s'}. "
+    if st.toggle("Compare paths", key="explore_perf_compare"):
+        _compare_paths(models, rows, limits, length, faster, uid)
+    st.caption(f"Estimated longest chain · {len(rows)} models · {elapsed_label(length)}. "
                "Each row changes one model and recalculates all paths. Another path can take over. "
                "This uses current dependencies and unlimited parallelism, excluding tests, queues and hooks. "
                "These estimates cannot be added together or treated as elapsed time saved.")
     _open_model_table(rows, f"perf_chain_{uid}", {
         "SAVED": st.column_config.NumberColumn("Model time saved"),
         "REDUCTION": st.column_config.NumberColumn("Shorter chain", help="Estimated reduction if only this model changes"),
-        "LIMIT": st.column_config.TextColumn("Limiting path via", width="medium",
-            help="Longest model on the competing branch, excluding shared steps."),
         "STEP": st.column_config.NumberColumn("Step", help="Position along the longest model chain"),
     })
+
+
+def _compare_paths(models, rows, limits, length, faster, uid):
+    names = models.set_index("UNIQUE_ID")["NAME"].to_dict()
+    times = models.set_index("UNIQUE_ID")["EXECUTION_TIME"].astype(float).to_dict()
+    original = rows.sort_values("STEP")["UNIQUE_ID"].tolist()
+    with st.container(border=True):
+        chosen = st.selectbox("Model to speed up", rows["UNIQUE_ID"].tolist(),
+                              format_func=names.get, key=f"perf_compare_{uid}")
+        other = limits.get(chosen, [])
+        after = length - times[chosen] * faster / 100
+        finish = length - rows.loc[rows["UNIQUE_ID"] == chosen, "REDUCTION"].iloc[0]
+        st.markdown(f"**{names[chosen]}** · {faster}% less runtime · estimated finish moves "
+                    f"from **{elapsed_label(length)}** to **{elapsed_label(finish)}**.")
+        if other:
+            shared = set(original).intersection(other)
+            overlap = (f"The two paths share {len(shared)} model{'s' if len(shared) != 1 else ''}."
+                       if shared else "The two paths have no models in common.")
+            st.write(f"{overlap} The other path finishes {elapsed_label(finish - after)} after the shortened one. "
+                     "The dashed line marks the new finish.")
+        else:
+            st.write("This path still finishes last. The full model saving carries through to the estimate.")
+        st.altair_chart(path_comparison_chart(original, other, chosen, faster, names, times))
+        st.caption("Each block is a model. Hover for its name and duration. Times start at zero and assume "
+                   "all models can start as soon as their dependencies finish.")
+        with st.expander("Models in dependency order"):
+            paths = [("Original path", original)]
+            if other:
+                paths.append(("Other path", other))
+            for col, (title, path) in zip(st.columns(len(paths)), paths):
+                col.markdown(f"**{title}**")
+                for step, model in enumerate(path, 1):
+                    label = f"{step}. {names[model]} · {elapsed_label(times[model])}"
+                    col.write(f"**{label}**" if model == chosen else label)
 
 
 def _render_overview(days):
@@ -221,7 +253,6 @@ def _render_overview(days):
 def _inspect_build(job, invocation_id):
     st.session_state["section_performance_view"] = "Build bottlenecks"
     st.session_state["explore_perf_job"] = job
-    st.session_state["explore_perf_build"] = invocation_id
     st.session_state["perf_requested_run"] = invocation_id
 
 
