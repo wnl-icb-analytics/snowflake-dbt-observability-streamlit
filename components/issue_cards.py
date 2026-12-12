@@ -165,18 +165,78 @@ def test_kind(test_name, namespace) -> str:
     return test_name or namespace or "test"
 
 
-def accepted_values(test_params):
-    """Pull the accepted `values` list out of a test_params JSON string, if any."""
-    if not test_params:
-        return None
+def _test_params(test_params):
     try:
         data = json.loads(test_params) if isinstance(test_params, str) else test_params
     except (ValueError, TypeError):
-        return None
-    vals = data.get("values") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def accepted_values(test_params):
+    """Pull the accepted `values` list out of a test_params JSON string, if any."""
+    vals = _test_params(test_params).get("values")
     if isinstance(vals, list) and vals:
         return [str(v) for v in vals]
     return None
+
+
+def _bounds(params):
+    low, high = params.get("min_value"), params.get("max_value")
+    strict = params.get("strictly", False) or not params.get("inclusive", True)
+    if low is not None and high is not None:
+        return f"between {low} and {high} ({'exclusive' if strict else 'inclusive'})"
+    if low is not None:
+        return f"more than {low}" if strict else f"at least {low}"
+    if high is not None:
+        return f"less than {high}" if strict else f"at most {high}"
+    return ""
+
+
+def describe_test_warning(row, count):
+    """Return the affected fields and what dbt counted, without querying source rows."""
+    params = _test_params(row.get("TEST_PARAMS"))
+    name = row["TEST_NAME"] or "test"
+    column = row.get("COLUMN_NAME")
+    if not _present(column):
+        column = params.get("column_name") or ""
+
+    def counted(noun):
+        if is_missing(count):
+            return noun.capitalize() + "s"
+        return f"{int(count):,} {noun}" + ("" if count == 1 else "s")
+
+    if name == "not_null":
+        return column, f"{counted('row')} with a missing value"
+    if name == "unique":
+        return column, f"{counted('distinct value')} appearing more than once"
+    if name == "unique_combination_of_columns":
+        keys = params.get("combination_of_columns")
+        if isinstance(keys, list):
+            column = ", ".join(map(str, keys))
+        return column, counted("duplicate key combination")
+    if name == "accepted_values":
+        allowed = accepted_values(params)
+        if allowed:
+            return column, f"{counted('distinct value')} outside the allowed set ({', '.join(allowed)})"
+        return column, counted("unexpected distinct value")
+    if name == "accepted_range":
+        bounds = _bounds(params)
+        rule = f"Expected {bounds}." if bounds else ""
+        return column, f"{counted('row')} outside the allowed range. {rule}".strip()
+    if name == "expect_table_row_count_to_be_between":
+        bounds = _bounds(params)
+        rule = f"Row count must be {bounds}." if bounds else "Row count check."
+        condition = row.get("WARN_IF")
+        trigger = f" Warns when failures {condition}." if _present(condition) else ""
+        return column, f"{rule} {counted('failure')} reported.{trigger}"
+    if row.get("ORIGINAL_PATH") == "tests/epd_covers_slam_cost_window.sql":
+        return "activity_month", f"{counted('month')} with SLAM costs but no EPD prescribing costs"
+
+    for detail in (row.get("TEST_RESULTS_DESCRIPTION"), row.get("DESCRIPTION")):
+        if _present(detail) and str(detail).strip().lower() not in ("warn", "warning", "fail", "error", "pass"):
+            return column, f"{counted('result')} · {detail}"
+    return column, f"{counted('result')} for {name.replace('_', ' ')}"
 
 
 def _model_fqn(row):

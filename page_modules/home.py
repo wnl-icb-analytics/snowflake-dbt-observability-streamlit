@@ -20,8 +20,10 @@ from components.formatting import (
     issue_status,
     to_datetime,
     truncate,
+    warning_age,
 )
 from components.issue_cards import (
+    describe_test_warning,
     render_model_error_card,
     render_test_issue_card,
     where_it_broke,
@@ -162,7 +164,6 @@ def _issue_table(nodes: pd.DataFrame, tests: pd.DataFrame) -> pd.DataFrame:
             "NAME": tests["TEST_NAME"],
             "MODEL": tests["TABLE_NAME"],
             "ID": tests["TEST_UNIQUE_ID"],
-            "FAILING_ROWS": tests["FAILURES"],
             "SINCE": tests["STREAK_STARTED_AT"],
             "LATEST_AT": tests["LATEST_AT"],
             "LAST_REAL_AT": tests["LAST_REAL_AT"],
@@ -173,7 +174,6 @@ def _issue_table(nodes: pd.DataFrame, tests: pd.DataFrame) -> pd.DataFrame:
             "NAME": nodes["NAME"],
             "MODEL": "",
             "ID": nodes["UNIQUE_ID"],
-            "FAILING_ROWS": None,
             "SINCE": nodes["STREAK_STARTED_AT"],
             "LATEST_AT": nodes["LATEST_AT"],
             "LAST_REAL_AT": nodes["LAST_REAL_AT"],
@@ -191,26 +191,95 @@ def _open_selected(selected):
         nav.open_model(selected["ID"])
 
 
-def _render_warnings(warn_nodes: pd.DataFrame, warn_tests: pd.DataFrame):
-    total = len(warn_nodes) + len(warn_tests)
-    st.subheader(f"Warnings ({total:,})")
-    st.caption(
-        "Tests whose latest non-skipped result is warn: the check found rows, but its severity "
-        "is warn so the build carried on. Models appear here when they built with warnings. "
-        "Since = first warn after the last pass."
-    )
+def _warning_change(row, cutoff):
+    if pd.notna(row["SINCE"]) and row["SINCE"] >= cutoff:
+        return "New"
+    if pd.notna(row["LAST_REAL_AT"]) and row["LAST_REAL_AT"] < cutoff:
+        return "Not rerun"
+    if any(is_missing(row[key]) for key in ("SINCE", "LAST_REAL_AT", "COUNT", "PRIOR_COUNT")):
+        return "No comparison"
+    if row["COUNT"] == row["PRIOR_COUNT"]:
+        return "Unchanged"
+    return "Higher" if row["COUNT"] > row["PRIOR_COUNT"] else "Lower"
+
+
+def _warning_table(warn_nodes: pd.DataFrame, warn_tests: pd.DataFrame, cutoff):
     df = _issue_table(warn_nodes, warn_tests)
+    details = {}
+    for _, row in warn_tests.iterrows():
+        count = row["FAILURES"] if not is_missing(row["FAILURES"]) else row["FAILED_ROW_COUNT"]
+        details[row["TEST_UNIQUE_ID"]] = (*describe_test_warning(row, count), count, row.get("PRIOR_COUNT"))
+    for _, row in warn_nodes.iterrows():
+        message = row.get("MESSAGE")
+        if is_missing(message) or str(message).strip().lower() in ("", "warn", "warning"):
+            message = "Built with a warning. dbt supplied no further detail."
+        details[row["UNIQUE_ID"]] = ("", message, None, None)
+    df[["FIELD", "FINDING", "COUNT", "PRIOR_COUNT"]] = pd.DataFrame(df["ID"].map(details).tolist(), index=df.index)
+    df["MODEL"] = df["MODEL"].where(df["KIND"] == "test", df["NAME"])
+    df["CHANGE"] = df.apply(_warning_change, axis=1, cutoff=cutoff)
+    df.loc[df["CHANGE"].isin(["New", "Not rerun", "No comparison"]), "PRIOR_COUNT"] = None
+    order = ["New", "Higher", "Lower", "Unchanged", "No comparison", "Not rerun"]
+    df["PRIORITY"] = df["CHANGE"].map(order.index)
+    return df.sort_values(["PRIORITY", "SINCE"], ascending=[True, False])
+
+
+def _render_warnings(warn_nodes: pd.DataFrame, warn_tests: pd.DataFrame):
+    now = pd.Timestamp.now(tz="UTC")
+    days = nav.days()
+    df = _warning_table(warn_nodes, warn_tests, now - pd.Timedelta(days=days))
+    title, view = st.columns([4, 1], vertical_alignment="center")
+    title.subheader(f"Warnings ({len(df):,})")
+    table = view.toggle("Table view", key="home_warning_table_view")
+    counts = df["CHANGE"].value_counts()
+    summary = [f"{counts.get('New', 'No')} new warnings in the last {days} days"]
+    for label, wording in (("Higher", "higher"), ("Lower", "lower"), ("Unchanged", "unchanged"),
+                           ("No comparison", "without a comparison"), ("Not rerun", "not rerun")):
+        if label in counts:
+            summary.append(f"{counts[label]} {wording}")
+    st.caption(" · ".join(summary), help=(
+        "New warnings started in this period, including those that returned after a pass. "
+        "Counts compare the latest warning with the last warning before the period. "
+        "Unchanged counts can still involve different records."
+    ))
+    if not table:
+        changed = df["CHANGE"].isin(["New", "Higher", "Lower"]).any()
+        height = 460 if changed else 300
+        with st.container(height=height if len(df) > 4 else "content", border=True):
+            for _, row in df.iterrows():
+                target, finding, dates, action = st.columns([3, 5, 2, 1.4], vertical_alignment="center")
+                is_test = row["KIND"] == "test"
+                target = target.container(gap=None)
+                finding = finding.container(gap=None)
+                target.markdown(f"**{row['MODEL'] or row['NAME']}**")
+                if row["FIELD"]:
+                    target.caption(row["FIELD"])
+                finding.write(row["FINDING"])
+                change = row["CHANGE"]
+                if change in ("Higher", "Lower"):
+                    change = f"{change} by {abs(row['COUNT'] - row['PRIOR_COUNT']):,.0f} (was {row['PRIOR_COUNT']:,.0f})"
+                finding.caption(f"**{change}** · {row['NAME'] if is_test else row['KIND']}")
+                dates.caption(
+                    f"First {warning_age(row['SINCE'], now)}  \nLast {warning_age(row['LAST_REAL_AT'], now)}",
+                    help=f"First warned {format_timestamp(row['SINCE'])}  \nLast warned {format_timestamp(row['LAST_REAL_AT'])} (UK time)",
+                )
+                if action.button(f"Open {row['KIND']}", type="tertiary", key=f"home_warn_{row['ID']}"):
+                    _open_selected(row)
+        return
     _open_selected(ui.table(
         df,
         key="home_warnings_table",
         noun="warnings",
         columns={
-            "NAME": st.column_config.TextColumn("Name", width="large"),
-            "KIND": "Type",
             "MODEL": "Model",
-            "FAILING_ROWS": st.column_config.NumberColumn("Rows found", format="localized"),
-            "SINCE": ui.datetime_column("Warning since"),
-            "LAST_REAL_AT": ui.datetime_column("Last warned"),
+            "FIELD": "Column(s)",
+            "FINDING": st.column_config.TextColumn("What triggered the warning", width="large"),
+            "CHANGE": f"Change ({days}d)",
+            "COUNT": st.column_config.NumberColumn("Count", format="localized"),
+            "PRIOR_COUNT": st.column_config.NumberColumn("Previous", format="localized"),
+            "SINCE": st.column_config.DatetimeColumn("First warned", format="distance"),
+            "LAST_REAL_AT": st.column_config.DatetimeColumn("Last warned", format="distance"),
+            "NAME": "Name",
+            "KIND": "Type",
         },
     ))
 

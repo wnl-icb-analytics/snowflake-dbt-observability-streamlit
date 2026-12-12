@@ -2,8 +2,93 @@ import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from components import charts, detail, explorer, ui
+from components.formatting import warning_age
+from components.issue_cards import describe_test_warning
 from page_modules.alerts import _calculate_test_resolution_metrics
+from page_modules.home import _warning_table
 from services.jobs_service import expected_slots, match_slots
+
+
+def test_warning_ages_use_full_months_and_handle_missing_dates():
+    now = pd.Timestamp("2026-12-12 12:00", tz="UTC")
+    assert warning_age("2026-12-11 10:00", now) == "a day ago"
+    assert warning_age("2026-09-12 10:00", now) == "3 months ago"
+    assert warning_age("2026-09-13 10:00", now) == "2 months ago"
+    assert warning_age(pd.NaT, now) == "Unknown"
+
+
+def test_recent_and_increased_warnings_come_first_without_reusing_old_counts():
+    rows = pd.DataFrame([
+        {"TEST_UNIQUE_ID": f"test.x.{i}", "TEST_NAME": "unique", "TABLE_NAME": "orders",
+         "STREAK_STARTED_AT": start, "LATEST_AT": last, "LAST_REAL_AT": last,
+         "FAILURES": 4, "PRIOR_COUNT": prior}
+        for i, (start, last, prior) in enumerate([
+            ("2026-07-01", "2026-12-10", 4),
+            ("2026-06-01", "2026-10-10", 4),
+            ("2026-06-01", "2026-12-10", 0),
+            ("2026-06-01", "2026-12-10", 9),
+            ("2026-12-09", "2026-12-10", 7),
+            ("2026-06-01", "2026-12-10", None),
+        ])
+    ])
+    df = _warning_table(pd.DataFrame(), rows, pd.Timestamp("2026-12-05", tz="UTC"))
+    assert df["CHANGE"].tolist() == ["New", "Higher", "Lower", "Unchanged", "No comparison", "Not rerun"]
+    assert pd.isna(df.iloc[0]["PRIOR_COUNT"])
+    assert df.iloc[1]["PRIOR_COUNT"] == 0
+    assert df.iloc[1]["ID"] == "test.x.2"
+
+
+def test_warning_explains_values_ranges_and_composite_keys():
+    field, finding = describe_test_warning({
+        "TEST_NAME": "accepted_values", "COLUMN_NAME": "gender_code",
+        "TEST_PARAMS": '{"values": ["1", "2", "9", "X"]}',
+    }, 37)
+    assert field == "gender_code"
+    assert finding == "37 distinct values outside the allowed set (1, 2, 9, X)"
+    _, finding = describe_test_warning({
+        "TEST_NAME": "accepted_range", "TEST_PARAMS": {"min_value": 0, "max_value": 5, "inclusive": False},
+    }, 1)
+    assert "1 row outside" in finding and "between 0 and 5 (exclusive)" in finding
+    field, finding = describe_test_warning({
+        "TEST_NAME": "unique_combination_of_columns", "TEST_PARAMS": {"combination_of_columns": ["id", "date"]},
+    }, 1234)
+    assert field == "id, date"
+    assert finding == "1,234 duplicate key combinations"
+
+
+def test_warning_keeps_zero_failures_and_handles_missing_metadata():
+    _, finding = describe_test_warning({
+        "TEST_NAME": "expect_table_row_count_to_be_between", "TEST_PARAMS": {"min_value": 1}, "WARN_IF": "< 1",
+    }, 0)
+    assert "at least 1" in finding and "0 failures" in finding and "< 1" in finding
+    _, finding = describe_test_warning({
+        "TEST_NAME": "custom", "TEST_PARAMS": "invalid", "TEST_RESULTS_DESCRIPTION": "Warn", "DESCRIPTION": "Check dates",
+    }, None)
+    assert "Check dates" in finding
+
+
+def test_home_warnings_show_details_and_preserve_navigation():
+    app = AppTest.from_string("""
+import pandas as pd
+from page_modules.home import _render_warnings
+dates = dict(STREAK_STARTED_AT="2026-12-01", LATEST_AT="2026-12-07", LAST_REAL_AT="2026-12-06")
+tests = pd.DataFrame([dict(dates, TEST_UNIQUE_ID="test.x.a", TABLE_NAME="orders", COLUMN_NAME="price",
+                           TEST_NAME="not_null", FAILURES=None, FAILED_ROW_COUNT=4)])
+nodes = pd.DataFrame([dict(dates, UNIQUE_ID="model.x.b", RESOURCE_TYPE="model", NAME="items", MESSAGE="Warn")])
+_render_warnings(nodes, tests)
+""").run()
+    assert any("4 rows with a missing value" in item.value for item in app.markdown)
+    assert any(item.value == "price" for item in app.caption)
+    app.button[0].click().run()
+    assert app.query_params["test"] == ["test.x.a"]
+    app.button[1].click().run()
+    assert app.query_params["model"] == ["model.x.b"]
+    app.toggle[0].set_value(True).run()
+    assert not app.exception
+    table = app.dataframe[0].value
+    assert table["MODEL"].tolist() == ["orders", "items"]
+    assert table.iloc[0]["COUNT"] == 4
+    assert "no further detail" in table.iloc[1]["FINDING"]
 
 
 def test_alerts_keep_daily_counts_when_no_tests_recover():

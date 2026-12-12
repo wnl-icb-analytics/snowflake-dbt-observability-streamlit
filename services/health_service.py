@@ -150,11 +150,13 @@ def get_test_issues(days: int = DEFAULT_LOOKBACK_DAYS, as_of: str | None = None)
 
     STREAK_*: first fail/error since the last pass or warn (for warnings, first
     warn since the last pass) with the trigger, commit and GitHub run of its
-    invocation. LATEST_*: the latest result, which may be a skip."""
+    invocation. LATEST_*: the latest result, which may be a skip.
+    PRIOR_COUNT is the latest warning count before the selected range."""
     query = f"""
     WITH {_CLOCK},
     results AS (
-        SELECT r.test_unique_id, r.invocation_id, r.status, r.detected_at, r.created_at
+        SELECT r.test_unique_id, r.invocation_id, r.status, r.detected_at, r.created_at,
+            COALESCE(r.failures, r.failed_row_count) AS result_count
         FROM {ELEMENTARY_SCHEMA}.elementary_test_results r
         JOIN {ELEMENTARY_SCHEMA}.dbt_tests t ON t.unique_id = r.test_unique_id
         CROSS JOIN clock c
@@ -190,6 +192,8 @@ def get_test_issues(days: int = DEFAULT_LOOKBACK_DAYS, as_of: str | None = None)
             r.test_unique_id,
             MAX(IFF(r.status = 'pass', r.detected_at, NULL)) AS last_pass_at,
             MAX(IFF(r.status IN ('pass', 'warn'), r.detected_at, NULL)) AS last_ok_at,
+            MAX_BY(r.result_count, IFF(r.status = 'warn' AND r.detected_at < DATEADD(day, -{days}, c.now_utc),
+                                       r.detected_at, NULL)) AS prior_count,
             COUNT_IF(r.status IN ('fail', 'error') AND r.detected_at >= DATEADD(day, -{days}, c.now_utc)) AS failures_in_range
         FROM results r
         JOIN open_tests o ON o.test_unique_id = r.test_unique_id
@@ -211,8 +215,8 @@ def get_test_issues(days: int = DEFAULT_LOOKBACK_DAYS, as_of: str | None = None)
         o.test_unique_id,
         COALESCE(t.short_name, d.test_short_name, d.test_name) AS test_name,
         COALESCE(t.test_namespace, d.test_sub_type, d.test_type) AS test_namespace,
-        d.table_name,
-        d.column_name,
+        COALESCE(d.table_name, m.name) AS table_name,
+        COALESCE(d.column_name, t.test_column_name) AS column_name,
         o.status,
         o.latest_status,
         o.latest_at,
@@ -221,14 +225,17 @@ def get_test_issues(days: int = DEFAULT_LOOKBACK_DAYS, as_of: str | None = None)
         o.last_real_at,
         d.failures,
         d.failed_row_count,
-        d.test_params,
+        COALESCE(d.test_params, t.test_params) AS test_params,
         d.result_rows,
         d.test_results_description,
         d.test_results_query,
         d.detected_at,
         t.original_path,
+        t.description,
+        t.warn_if,
         t.severity,
         t.parent_model_unique_id,
+        a.prior_count,
         m.database_name AS model_database,
         m.schema_name AS model_schema,
         COALESCE(m.alias, m.name) AS model_relation,

@@ -64,6 +64,28 @@ def format_relative_time(ts, tz: str = UTC) -> str:
     return f"{int(seconds // 86400)}d ago"
 
 
+def warning_age(ts, now) -> str:
+    """Relative age of a warning using UK calendar months."""
+    start = to_local(ts)
+    if start is None:
+        return "Unknown"
+    end = to_local(now)
+    elapsed = (end - start).total_seconds()
+    months = (end.year - start.year) * 12 + end.month - start.month - (end.day < start.day)
+    if months > 0:
+        return "a month ago" if months == 1 else f"{months} months ago"
+    if elapsed < 60:
+        return "just now"
+    if elapsed < 3600:
+        minutes = int(elapsed // 60)
+        return "a minute ago" if minutes == 1 else f"{minutes} minutes ago"
+    if elapsed < 86400:
+        hours = int(elapsed // 3600)
+        return "an hour ago" if hours == 1 else f"{hours} hours ago"
+    days = int(elapsed // 86400)
+    return "a day ago" if days == 1 else f"{days} days ago"
+
+
 def format_when(ts, tz: str = UTC) -> str:
     """Local time with relative time, e.g. '2026-09-24 15:52 (4d ago)'."""
     if to_local(ts, tz) is None:
