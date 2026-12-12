@@ -138,7 +138,7 @@ def top_models_bar_chart(df: pd.DataFrame, height: int = 400) -> alt.Chart:
         alt.Chart(df)
         .mark_bar()
         .encode(
-            y=alt.Y("NAME:N", title="Model", sort="-x"),
+            y=alt.Y("NAME:N", title=None, sort="-x", axis=alt.Axis(labelLimit=380)),
             x=alt.X("TOTAL_TIME:Q", title="Total Execution Time (s)"),
             color=alt.value("#4a90d9"),
             tooltip=["NAME:N", "TOTAL_TIME:Q", "AVG_TIME:Q", "RUN_COUNT:Q"],

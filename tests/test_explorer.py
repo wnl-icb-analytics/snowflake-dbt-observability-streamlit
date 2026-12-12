@@ -6,7 +6,47 @@ from components.formatting import warning_age
 from components.issue_cards import describe_test_warning
 from page_modules.alerts import _calculate_test_resolution_metrics
 from page_modules.home import _warning_table
+from page_modules.performance import _run_label
 from services.jobs_service import expected_slots, match_slots
+from services.performance_service import chain_impact
+
+
+def test_build_labels_use_uk_start_and_end_not_generated_time():
+    label = _run_label({
+        "JOB_TYPE": "daily", "TRIGGER_TYPE": "manual", "GENERATED_AT": "2026-07-12 06:39:00",
+        "RUN_STARTED_AT": "2026-07-12 05:00:41", "RUN_COMPLETED_AT": "2026-07-12 05:45:32",
+    })
+    assert label == "Daily build · Workflow dispatch · 12 Jul 2026 06:00:41 to 06:45:32 UK time · 44m 51s"
+
+
+def test_parallel_paths_limit_the_effect_of_a_faster_model():
+    durations = {"a": 100, "b": 95, "end": 40}
+    length, impact = chain_impact(durations, [("end", "a"), ("end", "b")], 0.25)
+    assert length == 140
+    assert impact == {"a": 5, "end": 10}
+    assert durations["a"] == 100
+
+
+def test_equal_paths_and_cycles_do_not_claim_savings():
+    _, impact = chain_impact({"a": 100, "b": 100}, [], 0.5)
+    assert not any(impact.values())
+    assert chain_impact({"a": 1, "b": 1}, [("a", "b"), ("b", "a")], 0.5) == (None, {})
+
+
+def test_performance_shows_all_flagged_models_without_a_toggle(monkeypatch):
+    from page_modules import performance
+
+    frame = pd.DataFrame([{
+        "UNIQUE_ID": f"model.x.m{i}", "NAME": f"m{i}", "SCHEMA_NAME": "x", "INVOCATION_ID": "run1",
+        "JOB_TYPE": "daily", "TRIGGER_TYPE": "manual", "TARGET_NAME": "prod", "COMMAND": "build", "RUN_MODELS": 20,
+        "RUN_STARTED_AT": "2026-12-12 06:00:41", "RUN_COMPLETED_AT": "2026-12-12 06:45:32",
+        "MEDIAN_TIME": 60, "LATEST_TIME": 180, "RATIO": 3, "EXTRA_TIME": 120, "PRIOR_RUNS": 6,
+    } for i in range(12)])
+    monkeypatch.setattr(performance, "get_slowdowns", lambda days: frame)
+    at = AppTest.from_string("from page_modules.performance import _render_slowdowns; _render_slowdowns(14)").run()
+    assert not at.exception
+    assert "Daily build" in at.markdown[0].value and "44m 51s" in at.markdown[0].value
+    assert not at.toggle and len(at.dataframe[0].value) == 12
 
 
 def test_warning_ages_use_full_months_and_handle_missing_dates():
